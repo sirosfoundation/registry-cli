@@ -214,17 +214,76 @@ func readSchemaDir(dir string) ([]string, error) {
 // finishCredential attaches the rulebook and the source-level metadata
 // (options) shared by every credential type.
 func (r *RulebookCatalog) finishCredential(cred *repoplugin.DiscoveredCredential, ctx repoplugin.Context, rulebooksDir, rawSlug string) {
-	rulebookCandidates := []string{
-		filepath.Join(rulebooksDir, "rb-"+cred.Slug, "README.md"),
-		filepath.Join(rulebooksDir, "rb-"+rawSlug, "README.md"),
+	cred.RulebookPath = findRulebook(rulebooksDir, cred.Slug, rawSlug)
+	cred.SchemaMetaSource = buildSchemaMetaFromOptions(ctx.Options, cred.Slug, ctx.BaseURL, ctx.Organization, cred.RulebookPath != "")
+}
+
+// findRulebook resolves rulebooks/rb-<slug>/README.md for the first of the
+// given slugs that has one, and returns "" if none does.
+//
+// It reads the directory rather than calling os.Stat on a constructed path,
+// so the answer is the name the directory actually holds and is the same on
+// a case-sensitive and a case-insensitive filesystem. An exact match wins
+// over one differing only in case, so a catalogue following the convention
+// resolves exactly as before.
+//
+// os.Stat was the earlier approach and made publication depend on the host:
+// rb-eInvoice/readme.md satisfies a stat for README.md on macOS and does not
+// on the Linux runner that publishes the registry. TS11 section 4.2 requires
+// a rulebookURI per attestation type, so the entry was dropped rather than
+// published without one - which is why eInvoice was absent from
+// registry.siros.org while building the same source locally produced it
+// (webuild-consortium/webuild-attestation-rulebooks-catalog#322).
+//
+// Only case is forgiven. A directory whose name genuinely differs from the
+// slug (rb-esg for esg-certificate, rb-microcredential for microcredentials,
+// rb-authorized-service-provider for service-provider-authorization) is
+// still not discovered, deliberately: matching across those would bind a
+// schema to a rulebook on a resemblance, and the catalogue's own naming
+// rules already say which name is right.
+func findRulebook(rulebooksDir string, slugs ...string) string {
+	entries, err := os.ReadDir(rulebooksDir)
+	if err != nil {
+		return ""
 	}
-	for _, rbPath := range rulebookCandidates {
-		if _, statErr := os.Stat(rbPath); statErr == nil {
-			cred.RulebookPath = rbPath
-			break
+	tried := make(map[string]bool, len(slugs))
+	for _, slug := range slugs {
+		if slug == "" || tried[strings.ToLower(slug)] {
+			continue
+		}
+		tried[strings.ToLower(slug)] = true
+		dir := matchName(rulebooksDir, entries, "rb-"+slug, true)
+		if dir == "" {
+			continue
+		}
+		files, readErr := os.ReadDir(dir)
+		if readErr != nil {
+			continue
+		}
+		if rb := matchName(dir, files, "README.md", false); rb != "" {
+			return rb
 		}
 	}
-	cred.SchemaMetaSource = buildSchemaMetaFromOptions(ctx.Options, cred.Slug, ctx.BaseURL, ctx.Organization, cred.RulebookPath != "")
+	return ""
+}
+
+// matchName returns the path of the entry named want, preferring an exact
+// match and falling back to one that differs only in case. wantDir selects
+// whether a directory or a file is wanted.
+func matchName(parent string, entries []os.DirEntry, want string, wantDir bool) string {
+	var fallback string
+	for _, entry := range entries {
+		if entry.IsDir() != wantDir {
+			continue
+		}
+		switch {
+		case entry.Name() == want:
+			return filepath.Join(parent, entry.Name())
+		case fallback == "" && strings.EqualFold(entry.Name(), want):
+			fallback = filepath.Join(parent, entry.Name())
+		}
+	}
+	return fallback
 }
 
 // discoverAssets searches for SVG templates, logos, and other visual assets
