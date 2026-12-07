@@ -94,12 +94,20 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 		// Discover visual assets (SVG templates, logos)
 		assets, assetFiles := discoverAssets(repoDir, sdJWTDir, slug, rawSlug, ctx.BaseURL, ctx.Organization)
 
-		// Parse JSON Schema and convert to VCTM (including asset references)
-		vctmJSON, err := convertJSONSchemaToVCTM(schemaPath, slug, ctx.BaseURL, ctx.Organization, assets)
+		// Parse JSON Schema and convert to VCTM (including asset references).
+		// A schema that leaves vct open falls back to the base VCT its
+		// rulebook names.
+		rulebookPath := findRulebook(rulebooksDir, slug, rawSlug)
+		baseVCT := rulebookBaseVCT(rulebookPath)
+		vctmJSON, usedRulebookVCT, err := convertJSONSchemaToVCTM(schemaPath, slug, ctx.BaseURL, ctx.Organization, assets, baseVCT)
 		if err != nil {
 			logger.Warn("skipping credential: JSON Schema conversion failed",
 				"file", filename, "slug", slug, "error", err)
 			continue
+		}
+		if usedRulebookVCT {
+			logger.Warn("schema has no vct value; using the base VCT named in the rulebook",
+				"file", filename, "slug", slug, "vct", baseVCT, "rulebook", rulebookPath)
 		}
 
 		cred := repoplugin.DiscoveredCredential{
@@ -214,17 +222,22 @@ func readSchemaDir(dir string) ([]string, error) {
 // finishCredential attaches the rulebook and the source-level metadata
 // (options) shared by every credential type.
 func (r *RulebookCatalog) finishCredential(cred *repoplugin.DiscoveredCredential, ctx repoplugin.Context, rulebooksDir, rawSlug string) {
-	rulebookCandidates := []string{
-		filepath.Join(rulebooksDir, "rb-"+cred.Slug, "README.md"),
+	cred.RulebookPath = findRulebook(rulebooksDir, cred.Slug, rawSlug)
+	cred.SchemaMetaSource = buildSchemaMetaFromOptions(ctx.Options, cred.Slug, ctx.BaseURL, ctx.Organization, cred.RulebookPath != "")
+}
+
+// findRulebook returns rulebooks/rb-<slug>/README.md (or the rb-<rawSlug>
+// form), or "" when the type has no rulebook.
+func findRulebook(rulebooksDir, slug, rawSlug string) string {
+	for _, rbPath := range []string{
+		filepath.Join(rulebooksDir, "rb-"+slug, "README.md"),
 		filepath.Join(rulebooksDir, "rb-"+rawSlug, "README.md"),
-	}
-	for _, rbPath := range rulebookCandidates {
-		if _, statErr := os.Stat(rbPath); statErr == nil {
-			cred.RulebookPath = rbPath
-			break
+	} {
+		if _, err := os.Stat(rbPath); err == nil {
+			return rbPath
 		}
 	}
-	cred.SchemaMetaSource = buildSchemaMetaFromOptions(ctx.Options, cred.Slug, ctx.BaseURL, ctx.Organization, cred.RulebookPath != "")
+	return ""
 }
 
 // discoverAssets searches for SVG templates, logos, and other visual assets
