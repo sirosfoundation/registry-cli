@@ -35,32 +35,33 @@ type propertyDef struct {
 	Required    []string                `json:"required"`
 }
 
-// schemaType is a JSON Schema "type" keyword. The keyword is either a string
-// or an array of strings (e.g. ["string", "null"]); the converter needs one
-// type, so an array yields its first entry other than "null".
-type schemaType string
+// schemaType is a JSON Schema "type" keyword: a single type name or an array
+// of them (e.g. ["string", "null"]). It keeps every listed type, since the
+// order of a type array carries no meaning.
+type schemaType []string
 
 func (t *schemaType) UnmarshalJSON(data []byte) error {
 	var single string
 	if err := json.Unmarshal(data, &single); err == nil {
-		*t = schemaType(single)
+		*t = schemaType{single}
 		return nil
 	}
 	var list []string
 	if err := json.Unmarshal(data, &list); err != nil {
 		return fmt.Errorf("type must be a string or an array of strings: %w", err)
 	}
-	*t = ""
-	for _, v := range list {
-		if v != "null" {
-			*t = schemaType(v)
-			return nil
+	*t = list
+	return nil
+}
+
+// has reports whether name is one of the listed types.
+func (t schemaType) has(name string) bool {
+	for _, v := range t {
+		if v == name {
+			return true
 		}
 	}
-	if len(list) > 0 {
-		*t = schemaType(list[0])
-	}
-	return nil
+	return false
 }
 
 // vctmOutput is the VCTM JSON structure per draft-ietf-oauth-sd-jwt-vc §6.
@@ -196,7 +197,7 @@ func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[s
 		}
 
 		// Handle nested objects — add child claims
-		if propDef.Type == "object" && propDef.Properties != nil {
+		if propDef.Type.has("object") && propDef.Properties != nil {
 			for childName, childDef := range propDef.Properties {
 				childClaim := vctmClaim{
 					Path: []interface{}{propName, childName},

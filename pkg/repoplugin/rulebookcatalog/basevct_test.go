@@ -13,17 +13,20 @@ import (
 
 func TestSchemaType_UnmarshalJSON(t *testing.T) {
 	tests := []struct {
-		in      string
-		want    schemaType
-		wantErr bool
+		in       string
+		want     []string
+		isObject bool
+		wantErr  bool
 	}{
-		{`"string"`, "string", false},
-		{`["string","null"]`, "string", false},
-		{`["null","object"]`, "object", false},
-		{`["null"]`, "null", false},
-		{`[]`, "", false},
-		{`42`, "", true},
-		{`[1]`, "", true},
+		{`"string"`, []string{"string"}, false, false},
+		{`"object"`, []string{"object"}, true, false},
+		{`["string","null"]`, []string{"string", "null"}, false, false},
+		{`["null","object"]`, []string{"null", "object"}, true, false},
+		{`["string","object"]`, []string{"string", "object"}, true, false},
+		{`["object","string"]`, []string{"object", "string"}, true, false},
+		{`[]`, []string{}, false, false},
+		{`42`, nil, false, true},
+		{`[1]`, nil, false, true},
 	}
 	for _, tt := range tests {
 		var got schemaType
@@ -32,20 +35,28 @@ func TestSchemaType_UnmarshalJSON(t *testing.T) {
 			t.Errorf("%s: err = %v, wantErr %v", tt.in, err, tt.wantErr)
 			continue
 		}
-		if !tt.wantErr && got != tt.want {
-			t.Errorf("%s: got %q, want %q", tt.in, got, tt.want)
+		if tt.wantErr {
+			continue
+		}
+		if strings.Join(got, ",") != strings.Join(tt.want, ",") {
+			t.Errorf("%s: got %v, want %v", tt.in, got, tt.want)
+		}
+		if got.has("object") != tt.isObject {
+			t.Errorf("%s: has(object) = %v, want %v", tt.in, got.has("object"), tt.isObject)
 		}
 	}
 }
 
-// A nullable object property ("type": ["object","null"]) must parse and still
-// yield its child claims.
+// An object property whose type is an array (["object","null"], or
+// ["string","object"] with object not first) must parse and still yield its
+// child claims.
 func TestConvert_TypeArray(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "s.json", `{"title":"T","type":"object","properties":{
 		"vct":{"const":"urn:test:1"},
 		"share":{"type":["number","null"]},
-		"addr":{"type":["object","null"],"properties":{"city":{"type":"string"}}}}}`)
+		"addr":{"type":["object","null"],"properties":{"city":{"type":"string"}}},
+		"alt":{"type":["string","object"],"properties":{"zip":{"type":"string"}}}}}`)
 	out, _, err := convertJSONSchemaToVCTM(filepath.Join(root, "s.json"), "s", "https://r.example", "org", nil, "")
 	if err != nil {
 		t.Fatal(err)
@@ -54,14 +65,16 @@ func TestConvert_TypeArray(t *testing.T) {
 	if err := json.Unmarshal(out, &v); err != nil {
 		t.Fatal(err)
 	}
-	found := false
-	for _, c := range v.Claims {
-		if len(c.Path) == 2 && c.Path[0] == "addr" && c.Path[1] == "city" {
-			found = true
+	for _, want := range [][2]string{{"addr", "city"}, {"alt", "zip"}} {
+		found := false
+		for _, c := range v.Claims {
+			if len(c.Path) == 2 && c.Path[0] == want[0] && c.Path[1] == want[1] {
+				found = true
+			}
 		}
-	}
-	if !found {
-		t.Errorf("child claim addr.city missing: %+v", v.Claims)
+		if !found {
+			t.Errorf("child claim %s.%s missing: %+v", want[0], want[1], v.Claims)
+		}
 	}
 }
 
