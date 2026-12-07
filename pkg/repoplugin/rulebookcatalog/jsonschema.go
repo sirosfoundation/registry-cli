@@ -15,7 +15,7 @@ type jsonSchema struct {
 	ID          string                  `json:"$id"`
 	Title       string                  `json:"title"`
 	Description string                  `json:"description"`
-	Type        string                  `json:"type"`
+	Type        schemaType              `json:"type"`
 	Version     string                  `json:"version"`
 	Properties  map[string]*propertyDef `json:"properties"`
 	Required    []string                `json:"required"`
@@ -24,7 +24,7 @@ type jsonSchema struct {
 
 // propertyDef represents a property definition within a JSON Schema.
 type propertyDef struct {
-	Type        string                  `json:"type"`
+	Type        schemaType              `json:"type"`
 	Const       interface{}             `json:"const"`
 	Enum        []interface{}           `json:"enum"`
 	Description string                  `json:"description"`
@@ -33,6 +33,34 @@ type propertyDef struct {
 	Properties  map[string]*propertyDef `json:"properties"`
 	Items       *propertyDef            `json:"items"`
 	Required    []string                `json:"required"`
+}
+
+// schemaType is a JSON Schema "type" keyword. The keyword is either a string
+// or an array of strings (e.g. ["string", "null"]); the converter needs one
+// type, so an array yields its first entry other than "null".
+type schemaType string
+
+func (t *schemaType) UnmarshalJSON(data []byte) error {
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		*t = schemaType(single)
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return fmt.Errorf("type must be a string or an array of strings: %w", err)
+	}
+	*t = ""
+	for _, v := range list {
+		if v != "null" {
+			*t = schemaType(v)
+			return nil
+		}
+	}
+	if len(list) > 0 {
+		*t = schemaType(list[0])
+	}
+	return nil
 }
 
 // vctmOutput is the VCTM JSON structure per draft-ietf-oauth-sd-jwt-vc §6.
@@ -109,21 +137,28 @@ var sdPattern = regexp.MustCompile(`(?i)(MUST be selectively disclos|selectively
 
 // convertJSONSchemaToVCTM reads a JSON Schema file and produces VCTM JSON bytes.
 // assets maps discovered asset keys to their registry URLs (already resolved).
-func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[string]string) ([]byte, error) {
+// fallbackVCT is used when the schema's vct property carries no value (no
+// const, examples or enum); the returned bool reports that it was used.
+func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[string]string, fallbackVCT string) ([]byte, bool, error) {
 	data, err := os.ReadFile(schemaPath)
 	if err != nil {
-		return nil, fmt.Errorf("reading schema file: %w", err)
+		return nil, false, fmt.Errorf("reading schema file: %w", err)
 	}
 
 	var schema jsonSchema
 	if err = json.Unmarshal(data, &schema); err != nil {
-		return nil, fmt.Errorf("parsing JSON Schema: %w", err)
+		return nil, false, fmt.Errorf("parsing JSON Schema: %w", err)
 	}
 
 	// Extract VCT
 	vct := extractVCT(&schema)
+	usedFallback := false
 	if vct == "" {
-		return nil, fmt.Errorf("no vct value found in schema %s", schemaPath)
+		if fallbackVCT == "" {
+			return nil, false, fmt.Errorf("no vct value found in schema %s", schemaPath)
+		}
+		vct = fallbackVCT
+		usedFallback = true
 	}
 
 	// Build required set for mandatory detection
@@ -205,10 +240,10 @@ func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[s
 
 	result, err := json.MarshalIndent(output, "", "  ")
 	if err != nil {
-		return nil, fmt.Errorf("marshaling VCTM: %w", err)
+		return nil, false, fmt.Errorf("marshaling VCTM: %w", err)
 	}
 
-	return result, nil
+	return result, usedFallback, nil
 }
 
 // extractVCT gets the VCT identifier from the schema's vct property.
@@ -316,4 +351,32 @@ func buildRendering(assets map[string]string) *vctmRendering {
 		return nil
 	}
 	return rendering
+}
+
+// rulebookVCTPatterns find the type-level VCT a rulebook names when the data
+// schema leaves vct open (issuer-specific VCTs that extend a base type), in
+// order of preference: an explicit "base VCT is: `<uri>`", the "MUST extend
+// `<uri>`" requirement on issuer VCTs, and an "extends" claim in an example.
+var rulebookVCTPatterns = []*regexp.Regexp{
+	regexp.MustCompile("(?i)base VCT is:?\\s*`([^`\\s]+)`"),
+	regexp.MustCompile("(?i)MUST extend\\s*`([^`\\s]+)`"),
+	regexp.MustCompile(`"extends"\s*:\s*"([^"\s]+)"`),
+}
+
+// rulebookBaseVCT returns the base VCT a rulebook names, or "" when the
+// rulebook cannot be read or names none.
+func rulebookBaseVCT(rulebookPath string) string {
+	if rulebookPath == "" {
+		return ""
+	}
+	data, err := os.ReadFile(rulebookPath)
+	if err != nil {
+		return ""
+	}
+	for _, re := range rulebookVCTPatterns {
+		if m := re.FindSubmatch(data); m != nil {
+			return string(m[1])
+		}
+	}
+	return ""
 }
