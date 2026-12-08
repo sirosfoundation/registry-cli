@@ -525,3 +525,31 @@ func (m *mockMetaResolver) Handles(source string) bool {
 func (m *mockMetaResolver) Resolve(source string) ([]ResolvedRepo, error) {
 	return m.resolve(source)
 }
+
+// Explicit sources resolve in manifest order on every run; the build output
+// (e.g. which attribute schema wins a shared path) depends on repo order.
+func TestResolveAll_ExplicitKeepsManifestOrder(t *testing.T) {
+	var sources []SourceEntry
+	var want []string
+	for _, n := range []string{"zeta", "alpha", "mike", "bravo", "yankee", "charlie", "xray", "delta"} {
+		url := "https://github.com/org/" + n + ".git"
+		sources = append(sources, SourceEntry{URL: "git:" + url})
+		want = append(want, url)
+	}
+	sources = append(sources, SourceEntry{URL: "file:///tmp/local-repo"})
+	want = append(want, "file:///tmp/local-repo")
+	// A repeated entry overrides the earlier one but keeps its position.
+	sources = append(sources, SourceEntry{URL: "git:https://github.com/org/mike.git", Branch: "other"})
+
+	m := &SourceManifest{Sources: sources, Defaults: SourceDefaults{Branch: "vctm"}}
+	for i := 0; i < 50; i++ {
+		repos, err := ResolveAll(m, nil)
+		require.NoError(t, err)
+		got := make([]string, len(repos))
+		for j, r := range repos {
+			got[j] = r.URL
+		}
+		require.Equal(t, want, got, "run %d", i)
+		assert.Equal(t, "other", repos[2].Branch)
+	}
+}
