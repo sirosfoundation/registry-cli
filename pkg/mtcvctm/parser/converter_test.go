@@ -457,18 +457,10 @@ func TestOutputFileName(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.baseName+"_"+tt.formatName, func(t *testing.T) {
-			got := OutputFileName(tt.baseName, tt.formatName)
-			// For known formats, check exact match; for unknown, check suffix pattern
-			if tt.formatName == "vctm" {
-				// vctm format uses "vctm.json" extension
-				if got != tt.want {
-					t.Errorf("OutputFileName(%q, %q) = %q, want %q", tt.baseName, tt.formatName, got, tt.want)
-				}
-			} else {
-				// Unknown formats fallback to simple suffix
-				if got != tt.want {
-					t.Errorf("OutputFileName(%q, %q) = %q, want %q", tt.baseName, tt.formatName, got, tt.want)
-				}
+			// A known format uses its own extension ("vctm.json" for vctm);
+			// an unknown one falls back to the format name as the suffix.
+			if got := OutputFileName(tt.baseName, tt.formatName); got != tt.want {
+				t.Errorf("OutputFileName(%q, %q) = %q, want %q", tt.baseName, tt.formatName, got, tt.want)
 			}
 		})
 	}
