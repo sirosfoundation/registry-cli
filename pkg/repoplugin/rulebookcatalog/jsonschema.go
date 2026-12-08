@@ -1,6 +1,7 @@
 package rulebookcatalog
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,28 +12,74 @@ import (
 // jsonSchema represents the subset of JSON Schema 2020-12 we need to parse
 // from EUDI-style credential validation schemas.
 type jsonSchema struct {
-	Schema      string                  `json:"$schema"`
-	ID          string                  `json:"$id"`
-	Title       string                  `json:"title"`
-	Description string                  `json:"description"`
-	Type        schemaType              `json:"type"`
-	Version     string                  `json:"version"`
-	Properties  map[string]*propertyDef `json:"properties"`
-	Required    []string                `json:"required"`
-	Defs        map[string]*jsonSchema  `json:"$defs"`
+	Schema      string                 `json:"$schema"`
+	ID          string                 `json:"$id"`
+	Title       string                 `json:"title"`
+	Description string                 `json:"description"`
+	Type        schemaType             `json:"type"`
+	Version     string                 `json:"version"`
+	Properties  properties             `json:"properties"`
+	Required    []string               `json:"required"`
+	Defs        map[string]*jsonSchema `json:"$defs"`
 }
 
 // propertyDef represents a property definition within a JSON Schema.
 type propertyDef struct {
-	Type        schemaType              `json:"type"`
-	Const       interface{}             `json:"const"`
-	Enum        []interface{}           `json:"enum"`
-	Description string                  `json:"description"`
-	Format      string                  `json:"format"`
-	Examples    []interface{}           `json:"examples"`
-	Properties  map[string]*propertyDef `json:"properties"`
-	Items       *propertyDef            `json:"items"`
-	Required    []string                `json:"required"`
+	Type        schemaType    `json:"type"`
+	Const       interface{}   `json:"const"`
+	Enum        []interface{} `json:"enum"`
+	Description string        `json:"description"`
+	Format      string        `json:"format"`
+	Examples    []interface{} `json:"examples"`
+	Properties  properties    `json:"properties"`
+	Items       *propertyDef  `json:"items"`
+	Required    []string      `json:"required"`
+}
+
+// properties is a JSON Schema "properties" keyword. It keeps the order the
+// schema lists them in, so that the generated claims come out in that order
+// on every build: a VCTM's bytes, and any "extends#integrity" over them, must
+// not change between builds of the same schema.
+type properties struct {
+	names []string
+	defs  map[string]*propertyDef
+}
+
+// UnmarshalJSON reads the properties object, recording its key order.
+func (p *properties) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		*p = properties{}
+		return nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("properties: expected an object")
+	}
+	out := properties{defs: make(map[string]*propertyDef)}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name, ok := tok.(string)
+		if !ok {
+			return fmt.Errorf("properties: expected a name")
+		}
+		var def propertyDef
+		if err := dec.Decode(&def); err != nil {
+			return fmt.Errorf("properties: %s: %w", name, err)
+		}
+		if _, dup := out.defs[name]; !dup {
+			out.names = append(out.names, name)
+		}
+		out.defs[name] = &def
+	}
+	*p = out
+	return nil
 }
 
 // schemaType is a JSON Schema "type" keyword: a single type name or an array
@@ -172,7 +219,8 @@ func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[s
 
 	// Build claims from properties
 	var claims []vctmClaim
-	for propName, propDef := range schema.Properties {
+	for _, propName := range schema.Properties.names {
+		propDef := schema.Properties.defs[propName]
 		if infrastructureClaims[propName] {
 			continue
 		}
@@ -199,8 +247,9 @@ func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[s
 		}
 
 		// Handle nested objects — add child claims
-		if propDef.Type.has("object") && propDef.Properties != nil {
-			for childName, childDef := range propDef.Properties {
+		if propDef.Type.has("object") && len(propDef.Properties.names) > 0 {
+			for _, childName := range propDef.Properties.names {
+				childDef := propDef.Properties.defs[childName]
 				childClaim := vctmClaim{
 					Path: []interface{}{propName, childName},
 					Display: []claimDisplay{
@@ -251,7 +300,7 @@ func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[s
 
 // extractVCT gets the VCT identifier from the schema's vct property.
 func extractVCT(schema *jsonSchema) string {
-	prop, ok := schema.Properties["vct"]
+	prop, ok := schema.Properties.defs["vct"]
 	if !ok {
 		return ""
 	}
