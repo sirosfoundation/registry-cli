@@ -66,11 +66,13 @@ func (t schemaType) has(name string) bool {
 
 // vctmOutput is the VCTM JSON structure per draft-ietf-oauth-sd-jwt-vc §6.
 type vctmOutput struct {
-	VCT         string        `json:"vct"`
-	Name        string        `json:"name,omitempty"`
-	Description string        `json:"description,omitempty"`
-	Display     []vctmDisplay `json:"display,omitempty"`
-	Claims      []vctmClaim   `json:"claims,omitempty"`
+	VCT              string        `json:"vct"`
+	Name             string        `json:"name,omitempty"`
+	Description      string        `json:"description,omitempty"`
+	Extends          string        `json:"extends,omitempty"`
+	ExtendsIntegrity string        `json:"extends#integrity,omitempty"`
+	Display          []vctmDisplay `json:"display,omitempty"`
+	Claims           []vctmClaim   `json:"claims,omitempty"`
 }
 
 type vctmDisplay struct {

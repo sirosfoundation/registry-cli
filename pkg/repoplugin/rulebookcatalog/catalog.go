@@ -209,6 +209,7 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 		schemaSlugs[slug] = true
 	}
 	results = append(results, r.discoverRulebookOnly(ctx, repoDir, sdJWTDir, rulebooksDir, schemaSlugs, results)...)
+	linkParentTypes(results, logger)
 
 	logger.Info("rulebook-catalog discovery complete",
 		"credentials", len(results))
