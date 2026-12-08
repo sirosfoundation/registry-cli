@@ -487,10 +487,38 @@ func processRepoWithPlugin(layoutName string, repo discovery.ResolvedRepo, repoD
 		return nil, nil, fmt.Errorf("plugin %q discover: %w", layoutName, err)
 	}
 
+	// Stage each credential's assets first. Assets that fail validation are
+	// not staged and their references are dropped from the generated VCTM,
+	// so every VCTM is final before a plugin links types by hash.
+	staged := make([]bool, len(discovered))
+	for i := range discovered {
+		cred := &discovered[i]
+		credDir := filepath.Join(repoDir, cred.Slug)
+		if mkErr := os.MkdirAll(credDir, 0o755); mkErr != nil {
+			logger.Warn("creating credential dir", "slug", cred.Slug, "error", mkErr)
+			continue
+		}
+		staged[i] = true
+		rejected := stageAssets(*cred, credDir, org, baseURL, logger)
+		if len(rejected) > 0 && len(cred.GeneratedVCTM) > 0 {
+			if pruned, dropErr := assets.DropURIs(cred.GeneratedVCTM, rejected); dropErr != nil {
+				logger.Warn("dropping rejected asset references", "slug", cred.Slug, "error", dropErr)
+			} else {
+				cred.GeneratedVCTM = pruned
+			}
+		}
+	}
+	if linker, ok := plugin.(repoplugin.StagedLinker); ok {
+		linker.LinkStaged(discovered, logger)
+	}
+
 	// Convert DiscoveredCredentials to SchemaMeta objects
 	var schemas []*schemameta.SchemaMeta
 	lastUpdated := make(map[string]string)
-	for _, cred := range discovered {
+	for i, cred := range discovered {
+		if !staged[i] {
+			continue
+		}
 		// Capture the plugin's original (pre-staging) source paths before
 		// they get copied into the slug-based credDir below — these are the
 		// real, git-tracked files, unlike the staged copies.
@@ -505,23 +533,7 @@ func processRepoWithPlugin(layoutName string, repo discovery.ResolvedRepo, repoD
 		// enrichment pass (buildCredentialData → findCredDir → orgSlugFromID)
 		// can locate them using the normalized slug.
 		credDir := filepath.Join(repoDir, cred.Slug)
-		if mkErr := os.MkdirAll(credDir, 0o755); mkErr != nil {
-			logger.Warn("creating credential dir", "slug", cred.Slug, "error", mkErr)
-			continue
-		}
-
-		// Stage discovered assets (SVG templates, logos) next to the
-		// credential. Assets that fail validation are not staged and their
-		// references are dropped from the generated VCTM.
-		rejected := stageAssets(cred, credDir, org, baseURL, logger)
 		vctmBytes := cred.GeneratedVCTM
-		if len(rejected) > 0 && len(vctmBytes) > 0 {
-			if pruned, dropErr := assets.DropURIs(vctmBytes, rejected); dropErr != nil {
-				logger.Warn("dropping rejected asset references", "slug", cred.Slug, "error", dropErr)
-			} else {
-				vctmBytes = pruned
-			}
-		}
 
 		// A file:// source reuses its staging directory between builds: remove
 		// format files left by an earlier build whose schema is gone.

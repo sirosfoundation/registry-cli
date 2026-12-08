@@ -19,6 +19,7 @@ package rulebookcatalog
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -35,6 +36,12 @@ func init() {
 
 // RulebookCatalog handles EUDI ARF-style rulebook catalog repositories.
 type RulebookCatalog struct{}
+
+// LinkStaged adds "extends" and "extends#integrity" to the base types once
+// the build has finalized every VCTM (see repoplugin.StagedLinker).
+func (r *RulebookCatalog) LinkStaged(creds []repoplugin.DiscoveredCredential, logger *slog.Logger) {
+	linkParentTypes(creds, logger)
+}
 
 func (r *RulebookCatalog) Name() string { return "rulebook-catalog" }
 
@@ -209,7 +216,6 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 		schemaSlugs[slug] = true
 	}
 	results = append(results, r.discoverRulebookOnly(ctx, repoDir, sdJWTDir, rulebooksDir, schemaSlugs, results)...)
-	linkParentTypes(results, logger)
 
 	logger.Info("rulebook-catalog discovery complete",
 		"credentials", len(results))

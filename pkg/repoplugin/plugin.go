@@ -99,6 +99,15 @@ type Plugin interface {
 	Discover(ctx Context) ([]DiscoveredCredential, error)
 }
 
+// StagedLinker is implemented by a plugin whose generated VCTMs refer to each
+// other by hash (for example "extends#integrity"). The build calls LinkStaged
+// once it has removed rejected asset references from every GeneratedVCTM, so
+// that the hashes cover the bytes that are published. LinkStaged may rewrite
+// GeneratedVCTM in place.
+type StagedLinker interface {
+	LinkStaged(creds []DiscoveredCredential, logger *slog.Logger)
+}
+
 // Registry holds all registered repo plugins.
 type Registry struct {
 	mu      sync.RWMutex

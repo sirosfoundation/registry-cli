@@ -54,6 +54,7 @@ func discoverByVCT(t *testing.T, root string, logs *bytes.Buffer) map[string]rep
 	if err != nil {
 		t.Fatal(err)
 	}
+	(&RulebookCatalog{}).LinkStaged(creds, slog.New(slog.NewTextHandler(logs, nil)))
 	out := make(map[string]repoplugin.DiscoveredCredential)
 	for _, c := range creds {
 		out[vctOf(c.GeneratedVCTM)] = c

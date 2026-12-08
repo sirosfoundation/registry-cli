@@ -59,9 +59,8 @@ func sriSHA256(data []byte) string {
 // parent the catalogue does not publish is logged and both members are left
 // out.
 //
-// The hash covers the VCTM bytes the plugin hands to the build. A build that
-// later rewrites the parent's VCTM (dropping rejected asset references) would
-// invalidate it.
+// The build calls it through LinkStaged after it has dropped rejected asset
+// references, so the hash covers the bytes that are published.
 func linkParentTypes(creds []repoplugin.DiscoveredCredential, logger *slog.Logger) {
 	byVCT := make(map[string]int)
 	vcts := make([]string, len(creds))
