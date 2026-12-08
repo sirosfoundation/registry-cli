@@ -7,13 +7,17 @@
 //	data-schemas/mdoc/<name>-mdoc.json       (mDOC validation schema; types
 //	                                          without an SD-JWT schema are
 //	                                          published as mdoc-only)
-//	rulebooks/rb-<slug>/README.md            (governance document)
+//	rulebooks/rb-<slug>/README.md            (governance document; a rulebook
+//	                                          with no data schema is published
+//	                                          from its own text when it names
+//	                                          a base VCT)
 //
 // This plugin converts JSON Schema validation definitions into VCTM format
 // and maps the directory structure to the registry pipeline's expectations.
 package rulebookcatalog
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -195,9 +199,98 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 			"has_rulebook", cred.RulebookPath != "")
 	}
 
+	// Slugs that have a schema file, whether or not it converted: their
+	// rulebook belongs to that schema.
+	schemaSlugs := make(map[string]bool, len(sdSlugs)+len(mdocBySlug))
+	for slug := range sdSlugs {
+		schemaSlugs[slug] = true
+	}
+	for slug := range mdocBySlug {
+		schemaSlugs[slug] = true
+	}
+	results = append(results, r.discoverRulebookOnly(ctx, repoDir, sdJWTDir, rulebooksDir, schemaSlugs, results)...)
+
 	logger.Info("rulebook-catalog discovery complete",
 		"credentials", len(results))
 	return results, nil
+}
+
+// discoverRulebookOnly publishes rulebooks/rb-<slug>/ directories that no
+// data schema claimed, when the rulebook names a base VCT: the VCTM is built
+// from the rulebook text. Each such type, and each rulebook left out, is
+// logged as a warning.
+func (r *RulebookCatalog) discoverRulebookOnly(ctx repoplugin.Context, repoDir, sdJWTDir, rulebooksDir string, schemaSlugs map[string]bool, found []repoplugin.DiscoveredCredential) []repoplugin.DiscoveredCredential {
+	logger := ctx.Logger
+	entries, err := os.ReadDir(rulebooksDir)
+	if err != nil {
+		return nil
+	}
+
+	usedRulebooks := make(map[string]bool)
+	usedSlugs := make(map[string]bool)
+	usedVCTs := make(map[string]string)
+	for _, c := range found {
+		usedSlugs[c.Slug] = true
+		if c.RulebookPath != "" {
+			usedRulebooks[c.RulebookPath] = true
+		}
+		var v struct {
+			VCT string `json:"vct"`
+		}
+		if len(c.GeneratedVCTM) > 0 && json.Unmarshal(c.GeneratedVCTM, &v) == nil && v.VCT != "" {
+			usedVCTs[v.VCT] = c.Slug
+		}
+	}
+
+	var results []repoplugin.DiscoveredCredential
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "rb-") {
+			continue
+		}
+		rawSlug := strings.TrimPrefix(e.Name(), "rb-")
+		slug := normalizeSlug(rawSlug)
+		rbPath := filepath.Join(rulebooksDir, e.Name(), "README.md")
+		if _, statErr := os.Stat(rbPath); statErr != nil || usedRulebooks[rbPath] || usedSlugs[slug] || schemaSlugs[slug] {
+			continue
+		}
+
+		vct := rulebookBaseVCT(rbPath)
+		if vct == "" {
+			logger.Warn("skipping rulebook: no data schema named after it and no base VCT in it",
+				"rulebook", rbPath, "slug", slug)
+			continue
+		}
+		if other, dup := usedVCTs[vct]; dup {
+			logger.Warn("skipping rulebook: its base VCT is already published by another type",
+				"rulebook", rbPath, "slug", slug, "vct", vct, "published_by", other)
+			continue
+		}
+
+		assets, assetFiles := discoverAssets(repoDir, sdJWTDir, slug, rawSlug, ctx.BaseURL, ctx.Organization)
+		vctmJSON, convErr := convertRulebookToVCTM(rbPath, slug, vct, assets)
+		if convErr != nil {
+			logger.Warn("skipping rulebook: no data schema named after it and the rulebook could not be converted",
+				"rulebook", rbPath, "slug", slug, "vct", vct, "error", convErr)
+			continue
+		}
+
+		cred := repoplugin.DiscoveredCredential{
+			Org:           ctx.Organization,
+			Slug:          slug,
+			GeneratedVCTM: vctmJSON,
+			FormatFiles:   make(map[string]string),
+			Assets:        assetFiles,
+			SourceURL:     ctx.Options["source_url"],
+			SourceRepo:    ctx.Options["source_repo"],
+		}
+		r.finishCredential(&cred, ctx, rulebooksDir, rawSlug)
+		usedSlugs[slug] = true
+		usedVCTs[vct] = slug
+		results = append(results, cred)
+		logger.Warn("rulebook has no data schema named after it; publishing a VCTM built from the rulebook",
+			"rulebook", rbPath, "slug", slug, "vct", vct)
+	}
+	return results
 }
 
 // readSchemaDir returns the sorted file names in dir. A missing directory
