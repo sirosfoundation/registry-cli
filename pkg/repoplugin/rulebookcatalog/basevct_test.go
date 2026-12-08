@@ -181,3 +181,59 @@ func TestDiscover_RulebookBaseVCT(t *testing.T) {
 		t.Errorf("no skip warning logged for orphan:\n%s", l)
 	}
 }
+
+// Claims follow the order the schema lists its properties in, children
+// before their parent claim, and the bytes are the same on every run.
+func TestConvert_ClaimOrderIsTheSchemaOrder(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "s.json", `{"title":"T","type":"object","properties":{
+		"vct":{"const":"urn:test:1"},
+		"zeta":{"type":"string"},"alpha":{"type":"string"},"mu":{"type":"string"},
+		"addr":{"type":"object","properties":{"street":{"type":"string"},"city":{"type":"string"},"area":{"type":"string"}}},
+		"beta":{"type":"string"},"omega":{"type":"string"},"kappa":{"type":"string"}}}`)
+	first, _, err := convertJSONSchemaToVCTM(filepath.Join(root, "s.json"), "s", "https://r.example", "org", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v vctmOutput
+	if err := json.Unmarshal(first, &v); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, c := range v.Claims {
+		parts := make([]string, len(c.Path))
+		for i, p := range c.Path {
+			parts[i] = p.(string)
+		}
+		got = append(got, strings.Join(parts, "."))
+	}
+	want := "zeta,alpha,mu,addr.street,addr.city,addr.area,addr,beta,omega,kappa"
+	if strings.Join(got, ",") != want {
+		t.Errorf("claims = %s, want %s", strings.Join(got, ","), want)
+	}
+	for i := 0; i < 20; i++ {
+		again, _, err := convertJSONSchemaToVCTM(filepath.Join(root, "s.json"), "s", "https://r.example", "org", nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(again, first) {
+			t.Fatalf("run %d produced different bytes", i)
+		}
+	}
+}
+
+func TestProperties_UnmarshalJSON(t *testing.T) {
+	var p properties
+	if err := json.Unmarshal([]byte(`{"b":{"type":"string"},"a":{"type":"string"},"b":{"type":"number"}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(p.names, ",") != "b,a" || !p.defs["b"].Type.has("number") {
+		t.Errorf("names = %v, b = %+v", p.names, p.defs["b"])
+	}
+	if err := json.Unmarshal([]byte(`null`), &p); err != nil || len(p.names) != 0 {
+		t.Errorf("null: %v %v", err, p.names)
+	}
+	if err := json.Unmarshal([]byte(`[1]`), &p); err == nil {
+		t.Error("array accepted")
+	}
+}
