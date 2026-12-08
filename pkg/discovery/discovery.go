@@ -94,7 +94,16 @@ func LoadManifest(path string) (*SourceManifest, error) {
 // Duplicate repos (same URL) are deduplicated, with explicit entries
 // taking precedence over meta-source results.
 func ResolveAll(manifest *SourceManifest, resolvers []Resolver) ([]ResolvedRepo, error) {
+	// Explicit entries keep manifest order: the build's output depends on
+	// the order repos are processed in.
 	explicit := make(map[string]ResolvedRepo)
+	var explicitOrder []string
+	addExplicit := func(key string, r ResolvedRepo) {
+		if _, dup := explicit[key]; !dup {
+			explicitOrder = append(explicitOrder, key)
+		}
+		explicit[key] = r
+	}
 	var discovered []ResolvedRepo
 
 	for _, entry := range manifest.Sources {
@@ -106,7 +115,7 @@ func ResolveAll(manifest *SourceManifest, resolvers []Resolver) ([]ResolvedRepo,
 			if branch == "" {
 				branch = manifest.Defaults.Branch
 			}
-			explicit[url] = ResolvedRepo{
+			addExplicit(url, ResolvedRepo{
 				URL:          url,
 				Branch:       branch,
 				Origin:       "explicit",
@@ -114,7 +123,7 @@ func ResolveAll(manifest *SourceManifest, resolvers []Resolver) ([]ResolvedRepo,
 				Path:         entry.Path,
 				Layout:       entry.Layout,
 				Options:      entry.Options,
-			}
+			})
 			continue
 		}
 
@@ -129,7 +138,7 @@ func ResolveAll(manifest *SourceManifest, resolvers []Resolver) ([]ResolvedRepo,
 			if org == "" {
 				org = "Local"
 			}
-			explicit[source] = ResolvedRepo{
+			addExplicit(source, ResolvedRepo{
 				URL:          source,
 				Branch:       "",
 				Origin:       "local",
@@ -137,7 +146,7 @@ func ResolveAll(manifest *SourceManifest, resolvers []Resolver) ([]ResolvedRepo,
 				Path:         entry.Path,
 				Layout:       entry.Layout,
 				Options:      entry.Options,
-			}
+			})
 			continue
 		}
 
@@ -180,7 +189,8 @@ func ResolveAll(manifest *SourceManifest, resolvers []Resolver) ([]ResolvedRepo,
 	seen := make(map[string]bool)
 	var result []ResolvedRepo
 
-	for _, r := range explicit {
+	for _, key := range explicitOrder {
+		r := explicit[key]
 		result = append(result, r)
 		seen[r.URL] = true
 	}
