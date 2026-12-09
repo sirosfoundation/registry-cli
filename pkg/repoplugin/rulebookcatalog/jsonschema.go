@@ -52,9 +52,9 @@ func (r *schemaRef) UnmarshalJSON(data []byte) error {
 // resolveRootObject returns the object schema that describes the credential
 // payload. That is schema itself when it has properties. Otherwise, for a
 // schema built from "#/$defs/<name>" references: allOf merges every
-// referenced definition, constraints on a repeated property included; oneOf
-// or anyOf takes the one branch that declares vct (a schema covering both the
-// issued payload and a presentation wrapper). The root's required list
+// referenced definition, constraints on a repeated property included, and
+// oneOf or anyOf adds the one branch that declares vct (a schema covering
+// both the issued payload and a presentation wrapper). The root's required list
 // applies too, and its title and description fill in where the definition has
 // none. Two branches declaring vct, or allOf definitions that contradict each
 // other, are an error. Anything else returns schema unchanged.
@@ -92,7 +92,7 @@ func resolveRootObject(schema *jsonSchema) (*jsonSchema, error) {
 			}
 		}
 	}
-	if len(out.Properties.names) == 0 {
+	{
 		var payload *jsonSchema
 		var payloadRef string
 		for _, refs := range [][]schemaRef{schema.OneOf, schema.AnyOf} {
@@ -110,11 +110,10 @@ func resolveRootObject(schema *jsonSchema) (*jsonSchema, error) {
 				payload, payloadRef = def, r.Ref
 			}
 		}
-		if payload == nil {
-			return schema, nil
-		}
-		if err := merge(payload); err != nil {
-			return nil, err
+		if payload != nil {
+			if err := merge(payload); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if len(out.Properties.names) == 0 {
@@ -147,6 +146,32 @@ func mergeProperties(dst *properties, src properties) error {
 	return nil
 }
 
+// sameMembers reports whether a and b hold the same values in any order:
+// JSON Schema "type" arrays and enums are sets.
+func sameMembers[T any](a, b []T) bool {
+	count := func(list []T) map[string]int {
+		m := make(map[string]int, len(list))
+		for _, v := range list {
+			k, err := json.Marshal(v)
+			if err != nil {
+				k = []byte(fmt.Sprint(v))
+			}
+			m[string(k)]++
+		}
+		return m
+	}
+	ca, cb := count(a), count(b)
+	if len(ca) != len(cb) {
+		return false
+	}
+	for k := range ca {
+		if cb[k] == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // mergeProperty combines two declarations of one property, both of which
 // apply: what only one sets is kept, and a type, const or enum that the two
 // set differently is an error.
@@ -161,7 +186,7 @@ func mergeProperty(a, b *propertyDef) (*propertyDef, error) {
 	switch {
 	case len(a.Type) == 0:
 		out.Type = b.Type
-	case len(b.Type) > 0 && !reflect.DeepEqual(a.Type, b.Type):
+	case len(b.Type) > 0 && !sameMembers(a.Type, b.Type):
 		return nil, fmt.Errorf("type %v and %v", a.Type, b.Type)
 	}
 	switch {
@@ -173,7 +198,7 @@ func mergeProperty(a, b *propertyDef) (*propertyDef, error) {
 	switch {
 	case len(a.Enum) == 0:
 		out.Enum = b.Enum
-	case len(b.Enum) > 0 && !reflect.DeepEqual(a.Enum, b.Enum):
+	case len(b.Enum) > 0 && !sameMembers(a.Enum, b.Enum):
 		return nil, fmt.Errorf("enum %v and %v", a.Enum, b.Enum)
 	}
 	if out.Description == "" {

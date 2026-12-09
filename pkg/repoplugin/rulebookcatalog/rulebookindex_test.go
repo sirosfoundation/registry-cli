@@ -242,6 +242,15 @@ func TestConvert_PropertiesUnderDefs(t *testing.T) {
 			"base":{"properties":{"vct":{"type":"string"},"b":{"type":"string"}}},
 			"fixed":{"required":["b"],"properties":{"vct":{"const":"urn:a:2"},"b":{"description":"B"}}}}}`, "urn:fallback:1",
 			"urn:a:2", "b*"},
+		{"allOf and oneOf payload", `{"title":"A","allOf":[{"$ref":"#/$defs/base"}],"oneOf":[{"$ref":"#/$defs/wrapper"},{"$ref":"#/$defs/payload"}],"$defs":{
+			"base":{"properties":{"vct":{"const":"urn:a:3"},"common":{"type":"string"}}},
+			"wrapper":{"properties":{"sd_jwt":{"type":"string"}}},
+			"payload":{"required":["message"],"properties":{"vct":{"type":"string"},"message":{"type":"string"}}}}}`, "",
+			"urn:a:3", "common,message*"},
+		{"type and enum as sets", `{"title":"A","allOf":[{"$ref":"#/$defs/one"},{"$ref":"#/$defs/two"}],"$defs":{
+			"one":{"properties":{"vct":{"enum":["urn:a","urn:b"]},"o":{"type":["object","null"]}}},
+			"two":{"properties":{"vct":{"enum":["urn:b","urn:a"]},"o":{"type":["null","object"]}}}}}`, "",
+			"urn:a", "o"},
 		{"allOf conflict", `{"title":"A","allOf":[{"$ref":"#/$defs/one"},{"$ref":"#/$defs/two"}],"$defs":{
 			"one":{"properties":{"vct":{"const":"urn:a:1"}}},"two":{"properties":{"vct":{"const":"urn:a:2"}}}}}`, "urn:fallback:1",
 			"", ""},
