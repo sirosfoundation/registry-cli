@@ -185,36 +185,97 @@ func TestDiscover_TypeMetadataVCT(t *testing.T) {
 	}
 }
 
-func TestConvert_PropertiesUnderDefs(t *testing.T) {
+// convertPaths converts schema and returns the VCTM's vct and its claims as
+// "path" or "path*" when mandatory.
+func convertPaths(t *testing.T, schema string) (string, []string, error) {
+	t.Helper()
 	root := t.TempDir()
-	writeFile(t, root, "s.json", `{
-	  "title": "Hello",
-	  "oneOf": [{"$ref": "#/$defs/issuance"}, {"$ref": "#/$defs/presentation"}],
-	  "$defs": {
-	    "issuance": {"type": "object", "required": ["message"], "properties": {
-	      "vct": {"const": "urn:hello:1"}, "message": {"type": "string"}, "extra": {"type": "string"}}},
-	    "presentation": {"type": "object", "properties": {"sd_jwt": {"type": "string"}}}
-	  }
-	}`)
-	out, usedFallback, err := convertJSONSchemaToVCTM(filepath.Join(root, "s.json"), "hello", "https://r.example", "org", nil, "")
+	writeFile(t, root, "s.json", schema)
+	out, _, err := convertJSONSchemaToVCTM(filepath.Join(root, "s.json"), "s", "https://r.example", "org", nil, "")
 	if err != nil {
-		t.Fatal(err)
+		return "", nil, err
 	}
 	var v vctmOutput
 	if err := json.Unmarshal(out, &v); err != nil {
 		t.Fatal(err)
 	}
-	if usedFallback || v.VCT != "urn:hello:1" || v.Name != "Hello" {
-		t.Errorf("vct %q name %q fallback %v", v.VCT, v.Name, usedFallback)
-	}
 	var paths []string
 	for _, c := range v.Claims {
-		paths = append(paths, c.Path[0].(string))
-		if c.Path[0] == "message" && !c.Mandatory {
-			t.Error("message should be mandatory")
+		p := c.Path[len(c.Path)-1].(string)
+		if c.Mandatory {
+			p += "*"
 		}
+		paths = append(paths, p)
 	}
-	if strings.Join(paths, ",") != "message,extra" {
-		t.Errorf("claims %v, want message,extra (from $defs/issuance)", paths)
+	return v.VCT, paths, nil
+}
+
+const helloDefs = `"$defs": {
+	    "issuance": {"type": "object", "required": ["message"], "properties": {
+	      "vct": {"const": "urn:hello:1"}, "message": {"type": "string"}, "extra": {"type": "string"}}},
+	    "presentation": {"type": "object", "properties": {"sd_jwt": {"type": "string"}}}
+	  }`
+
+func TestConvert_PropertiesUnderDefs(t *testing.T) {
+	tests := []struct {
+		name, schema, wantVCT, wantClaims string
+	}{
+		{"oneOf payload first", `{"title":"Hello","oneOf":[{"$ref":"#/$defs/issuance"},{"$ref":"#/$defs/presentation"}],` + helloDefs + `}`,
+			"urn:hello:1", "message*,extra"},
+		{"oneOf payload last", `{"title":"Hello","oneOf":[{"$ref":"#/$defs/presentation"},{"$ref":"#/$defs/issuance"}],` + helloDefs + `}`,
+			"urn:hello:1", "message*,extra"},
+		{"root required applies", `{"title":"Hello","required":["extra"],"anyOf":[{"$ref":"#/$defs/issuance"}],` + helloDefs + `}`,
+			"urn:hello:1", "message*,extra*"},
+		{"allOf merges", `{"title":"A","required":["c"],"allOf":[{"$ref":"#/$defs/base"},{"$ref":"#/$defs/attrs"}],"$defs":{
+			"base":{"required":["vct"],"properties":{"vct":{"const":"urn:a:1"}}},
+			"attrs":{"required":["b"],"properties":{"b":{"type":"string"},"c":{"type":"string"}}}}}`,
+			"urn:a:1", "b*,c*"},
+		{"two payloads", `{"title":"Hello","oneOf":[{"$ref":"#/$defs/issuance"},{"$ref":"#/$defs/other"}],"$defs":{
+			"issuance":{"properties":{"vct":{"const":"urn:hello:1"}}},"other":{"properties":{"vct":{"const":"urn:other:1"}}}}}`,
+			"", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vct, claims, err := convertPaths(t, tt.schema)
+			if tt.wantVCT == "" {
+				if err == nil {
+					t.Fatalf("converted to vct %q claims %v, want no vct", vct, claims)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if vct != tt.wantVCT || strings.Join(claims, ",") != tt.wantClaims {
+				t.Errorf("vct %q claims %v, want %q %s", vct, claims, tt.wantVCT, tt.wantClaims)
+			}
+		})
+	}
+}
+
+func TestDiscover_AmbiguousLinkStopsLookup(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "data-schemas/sd-jwt/s-sd-jwt.json", minimalSDJWT)
+	// Two rulebooks link the schema; only one names its vct.
+	writeFile(t, root, "rulebooks/rb-x/README.md", rulebookNaming("urn:test:1")+"\ndata-schemas/sd-jwt/s-sd-jwt.json\n")
+	writeFile(t, root, "rulebooks/rb-y/README.md", rulebookNaming("urn:y:1")+"\ndata-schemas/sd-jwt/s-sd-jwt.json\n")
+
+	var logs bytes.Buffer
+	if p := discoverBySlug(t, root, &logs)["s"].RulebookPath; p != "" {
+		t.Errorf("rulebook %q chosen although two rulebooks link the schema", p)
+	}
+}
+
+func TestDiscover_TypeMetadataVCTFindsRulebook(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "data-schemas/sd-jwt/pox-sd-jwt.json",
+		`{"title":"PoX","type":"object","properties":{"vct":{"type":"string"},"a":{"type":"string"}}}`)
+	writeFile(t, root, "data-schemas/sd-jwt/pox-sd-jwt-type-metadata.json", `{"vct":"urn:pox:7"}`)
+	writeFile(t, root, "rulebooks/rb-power-of-x/README.md", rulebookNaming("urn:pox:7"))
+
+	var logs bytes.Buffer
+	got := discoverBySlug(t, root, &logs)
+	if p := got["pox"].RulebookPath; p != filepath.Join(root, "rulebooks/rb-power-of-x/README.md") {
+		t.Fatalf("pox rulebook = %q, slugs %v:\n%s", p, keys(got), logs.String())
 	}
 }

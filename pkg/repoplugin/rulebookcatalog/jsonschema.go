@@ -32,35 +32,78 @@ type schemaRef struct {
 }
 
 // resolveRootObject returns the object schema that describes the credential
-// payload. That is schema itself unless it has no properties and points with
-// oneOf, anyOf or allOf at a "#/$defs/<name>" that has them (a schema covering
-// both the issued payload and a presentation wrapper): then the first such
-// definition, keeping the root's title and description where it has none.
+// payload. That is schema itself when it has properties. Otherwise, for a
+// schema built from "#/$defs/<name>" references: allOf merges every
+// referenced definition; oneOf or anyOf takes the one branch that declares
+// vct (a schema covering both the issued payload and a presentation wrapper).
+// The root's required list applies too, and its title and description fill
+// in where the definition has none. Anything else, such as two oneOf branches
+// declaring vct, returns schema unchanged, which converts to no vct.
 func resolveRootObject(schema *jsonSchema) *jsonSchema {
 	if len(schema.Properties.names) > 0 {
 		return schema
 	}
-	for _, refs := range [][]schemaRef{schema.OneOf, schema.AnyOf, schema.AllOf} {
-		for _, r := range refs {
-			name, ok := strings.CutPrefix(r.Ref, "#/$defs/")
-			if !ok {
+	defOf := func(r schemaRef) *jsonSchema {
+		name, ok := strings.CutPrefix(r.Ref, "#/$defs/")
+		if !ok {
+			return nil
+		}
+		return schema.Defs[name]
+	}
+
+	out := jsonSchema{Title: schema.Title, Description: schema.Description}
+	merge := func(def *jsonSchema) {
+		if out.Title == "" {
+			out.Title = def.Title
+		}
+		if out.Description == "" {
+			out.Description = def.Description
+		}
+		for _, n := range def.Properties.names {
+			if _, dup := out.Properties.defs[n]; dup {
 				continue
 			}
-			def := schema.Defs[name]
-			if def == nil || len(def.Properties.names) == 0 {
-				continue
+			if out.Properties.defs == nil {
+				out.Properties.defs = make(map[string]*propertyDef)
 			}
-			out := *def
-			if out.Title == "" {
-				out.Title = schema.Title
-			}
-			if out.Description == "" {
-				out.Description = schema.Description
-			}
-			return &out
+			out.Properties.names = append(out.Properties.names, n)
+			out.Properties.defs[n] = def.Properties.defs[n]
+		}
+		out.Required = append(out.Required, def.Required...)
+	}
+
+	for _, r := range schema.AllOf {
+		if def := defOf(r); def != nil {
+			merge(def)
 		}
 	}
-	return schema
+	if len(out.Properties.names) == 0 {
+		var payload *jsonSchema
+		for _, refs := range [][]schemaRef{schema.OneOf, schema.AnyOf} {
+			for _, r := range refs {
+				def := defOf(r)
+				if def == nil {
+					continue
+				}
+				if _, hasVCT := def.Properties.defs["vct"]; !hasVCT {
+					continue
+				}
+				if payload != nil && payload != def {
+					return schema
+				}
+				payload = def
+			}
+		}
+		if payload == nil {
+			return schema
+		}
+		merge(payload)
+	}
+	if len(out.Properties.names) == 0 {
+		return schema
+	}
+	out.Required = append(out.Required, schema.Required...)
+	return &out
 }
 
 // propertyDef represents a property definition within a JSON Schema.

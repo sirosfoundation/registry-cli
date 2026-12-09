@@ -104,31 +104,34 @@ func (ix *rulebookIndex) byName(slug, rawSlug string) string {
 // find returns the rulebook of a data schema: the one named after it; else
 // the only rulebook that links schemaFile; else the only rulebook naming vct.
 // A rulebook named after another data schema (taken) is never chosen by link
-// or VCT.
+// or VCT, and when several rulebooks link the schema none is chosen.
 func (ix *rulebookIndex) find(slug, rawSlug, schemaFile, vct string, taken map[string]bool) string {
 	if p := ix.byName(slug, rawSlug); p != "" {
 		return p
 	}
-	free := func(paths []string) string {
-		var out string
+	// free returns the one candidate not named after another schema; ok is
+	// false when there are several.
+	free := func(paths []string) (path string, ok bool) {
 		for _, p := range paths {
 			if s := ix.slugOf[p]; s != slug && taken[s] {
 				continue
 			}
-			if out != "" {
-				return ""
+			if path != "" {
+				return "", false
 			}
-			out = p
+			path = p
 		}
-		return out
+		return path, true
 	}
 	if schemaFile != "" {
-		if p := free(ix.byLink[schemaFile]); p != "" {
+		p, ok := free(ix.byLink[schemaFile])
+		if !ok || p != "" {
 			return p
 		}
 	}
 	if vct != "" {
-		return free(ix.byVCT[vct])
+		p, _ := free(ix.byVCT[vct])
+		return p
 	}
 	return ""
 }

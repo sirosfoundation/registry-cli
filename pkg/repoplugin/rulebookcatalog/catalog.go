@@ -123,7 +123,14 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 
 		// The rulebook is the one named after the schema, else the one that
 		// links the schema file, else the one naming the schema's vct.
-		rulebookPath := rulebooks.find(slug, rawSlug, filename, schemaFileVCT(schemaPath), schemaSlugs)
+		// A schema that leaves vct open is matched, and converted, with the
+		// vct of the type metadata document kept next to it.
+		metadataVCT := typeMetadataVCT(sdJWTDir, rawSlug)
+		matchVCT := schemaFileVCT(schemaPath)
+		if matchVCT == "" {
+			matchVCT = metadataVCT
+		}
+		rulebookPath := rulebooks.find(slug, rawSlug, filename, matchVCT, schemaSlugs)
 		if rulebookPath != "" {
 			claimed[rulebookPath] = true
 		}
@@ -132,7 +139,7 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 		// A schema that leaves vct open falls back to the vct of the type
 		// metadata document kept next to it, else to the base VCT its
 		// rulebook names.
-		fallbackVCT, fallbackFrom := typeMetadataVCT(sdJWTDir, rawSlug), rawSlug+"-sd-jwt-type-metadata.json"
+		fallbackVCT, fallbackFrom := metadataVCT, rawSlug+"-sd-jwt-type-metadata.json"
 		if fallbackVCT == "" {
 			fallbackVCT, fallbackFrom = rulebooks.baseVCT[rulebookPath], rulebookPath
 		}
