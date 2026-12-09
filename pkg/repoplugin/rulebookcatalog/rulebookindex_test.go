@@ -251,6 +251,14 @@ func TestConvert_PropertiesUnderDefs(t *testing.T) {
 			"one":{"properties":{"vct":{"enum":["urn:a","urn:b"]},"o":{"type":["object","null"]}}},
 			"two":{"properties":{"vct":{"enum":["urn:b","urn:a"]},"o":{"type":["null","object"]}}}}}`, "",
 			"urn:a", "o"},
+		{"inline allOf", `{"title":"A","allOf":[{"$ref":"#/$defs/payload"},{"required":["message"],"properties":{"extra":{"type":"string"}}}],"$defs":{
+			"payload":{"properties":{"vct":{"const":"urn:a:4"},"message":{"type":"string"}}}}}`, "",
+			"urn:a:4", "message*,extra"},
+		{"sole oneOf branch without vct", `{"title":"A","oneOf":[{"$ref":"#/definitions/p"}],"definitions":{
+			"p":{"required":["m"],"properties":{"m":{"type":"string"}}}}}`, "urn:fallback:1",
+			"urn:fallback:1", "m*"},
+		{"unresolvable ref", `{"title":"A","allOf":[{"$ref":"https://example.org/other.json"}]}`, "urn:fallback:1",
+			"", ""},
 		{"allOf conflict", `{"title":"A","allOf":[{"$ref":"#/$defs/one"},{"$ref":"#/$defs/two"}],"$defs":{
 			"one":{"properties":{"vct":{"const":"urn:a:1"}}},"two":{"properties":{"vct":{"const":"urn:a:2"}}}}}`, "urn:fallback:1",
 			"", ""},

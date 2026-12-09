@@ -22,52 +22,68 @@ type jsonSchema struct {
 	Properties  properties             `json:"properties"`
 	Required    []string               `json:"required"`
 	Defs        map[string]*jsonSchema `json:"$defs"`
-	OneOf       []schemaRef            `json:"oneOf"`
-	AnyOf       []schemaRef            `json:"anyOf"`
-	AllOf       []schemaRef            `json:"allOf"`
+	Definitions map[string]*jsonSchema `json:"definitions"`
+	Ref         string                 `json:"$ref"`
+	OneOf       []subschema            `json:"oneOf"`
+	AnyOf       []subschema            `json:"anyOf"`
+	AllOf       []subschema            `json:"allOf"`
 }
 
-// schemaRef is a subschema of oneOf, anyOf or allOf; only its $ref is used.
-// A boolean subschema (true or false) is valid JSON Schema and has no $ref.
-type schemaRef struct {
-	Ref string
+// subschema is an entry of oneOf, anyOf or allOf: a schema, or a boolean
+// (true or false, valid JSON Schema), which is left as nil.
+type subschema struct {
+	*jsonSchema
 }
 
-func (r *schemaRef) UnmarshalJSON(data []byte) error {
+func (s *subschema) UnmarshalJSON(data []byte) error {
 	var b bool
 	if json.Unmarshal(data, &b) == nil {
-		*r = schemaRef{}
+		s.jsonSchema = nil
 		return nil
 	}
-	var obj struct {
-		Ref string `json:"$ref"`
-	}
-	if err := json.Unmarshal(data, &obj); err != nil {
+	var js jsonSchema
+	if err := json.Unmarshal(data, &js); err != nil {
 		return fmt.Errorf("subschema must be an object or a boolean: %w", err)
 	}
-	r.Ref = obj.Ref
+	s.jsonSchema = &js
 	return nil
 }
 
 // resolveRootObject returns the object schema that describes the credential
-// payload. That is schema itself when it has properties. Otherwise, for a
-// schema built from "#/$defs/<name>" references: allOf merges every
-// referenced definition, constraints on a repeated property included, and
-// oneOf or anyOf adds the one branch that declares vct (a schema covering
-// both the issued payload and a presentation wrapper). The root's required list
-// applies too, and its title and description fill in where the definition has
-// none. Two branches declaring vct, or allOf definitions that contradict each
-// other, are an error. Anything else returns schema unchanged.
+// payload. That is schema itself when it has properties. Otherwise it is
+// built from the root's subschemas, each one inline or a "#/$defs/<name>" or
+// "#/definitions/<name>" reference: allOf merges every subschema, constraints
+// on a repeated property included, and oneOf or anyOf adds its one branch
+// that declares vct, or its only branch (a schema covering both the issued
+// payload and a presentation wrapper). The root's required list applies too,
+// and its title and description fill in where a subschema has none.
+//
+// A reference that does not resolve, two branches declaring vct, or allOf
+// subschemas that contradict each other are an error, so that no VCTM is
+// published with claims missing. A schema without properties or subschemas
+// is returned unchanged.
 func resolveRootObject(schema *jsonSchema) (*jsonSchema, error) {
 	if len(schema.Properties.names) > 0 {
 		return schema, nil
 	}
-	defOf := func(r schemaRef) *jsonSchema {
-		name, ok := strings.CutPrefix(r.Ref, "#/$defs/")
-		if !ok {
-			return nil
+	if len(schema.AllOf)+len(schema.OneOf)+len(schema.AnyOf) == 0 {
+		return schema, nil
+	}
+	// resolve returns the schema a subschema stands for, nil for a boolean.
+	resolve := func(sub subschema) (*jsonSchema, string, error) {
+		if sub.jsonSchema == nil {
+			return nil, "", nil
 		}
-		return schema.Defs[name]
+		if sub.Ref == "" {
+			return sub.jsonSchema, "an inline subschema", nil
+		}
+		if name, ok := strings.CutPrefix(sub.Ref, "#/$defs/"); ok && schema.Defs[name] != nil {
+			return schema.Defs[name], sub.Ref, nil
+		}
+		if name, ok := strings.CutPrefix(sub.Ref, "#/definitions/"); ok && schema.Definitions[name] != nil {
+			return schema.Definitions[name], sub.Ref, nil
+		}
+		return nil, "", fmt.Errorf("cannot resolve $ref %q", sub.Ref)
 	}
 
 	out := jsonSchema{Title: schema.Title, Description: schema.Description}
@@ -85,34 +101,47 @@ func resolveRootObject(schema *jsonSchema) (*jsonSchema, error) {
 		return nil
 	}
 
-	for _, r := range schema.AllOf {
-		if def := defOf(r); def != nil {
+	for _, sub := range schema.AllOf {
+		def, _, err := resolve(sub)
+		if err != nil {
+			return nil, fmt.Errorf("allOf: %w", err)
+		}
+		if def != nil {
 			if err := merge(def); err != nil {
 				return nil, fmt.Errorf("allOf: %w", err)
 			}
 		}
 	}
-	{
+	for _, alts := range []struct {
+		keyword string
+		subs    []subschema
+	}{{"oneOf", schema.OneOf}, {"anyOf", schema.AnyOf}} {
+		var branches []*jsonSchema
 		var payload *jsonSchema
-		var payloadRef string
-		for _, refs := range [][]schemaRef{schema.OneOf, schema.AnyOf} {
-			for _, r := range refs {
-				def := defOf(r)
-				if def == nil {
-					continue
-				}
-				if _, hasVCT := def.Properties.defs["vct"]; !hasVCT {
-					continue
-				}
-				if payload != nil && payload != def {
-					return nil, fmt.Errorf("both %s and %s declare vct: cannot tell which is the credential payload", payloadRef, r.Ref)
-				}
-				payload, payloadRef = def, r.Ref
+		var payloadName string
+		for _, sub := range alts.subs {
+			def, name, err := resolve(sub)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", alts.keyword, err)
 			}
+			if def == nil {
+				continue
+			}
+			branches = append(branches, def)
+			if _, hasVCT := def.Properties.defs["vct"]; !hasVCT {
+				continue
+			}
+			if payload != nil && payload != def {
+				return nil, fmt.Errorf("%s: both %s and %s declare vct: cannot tell which is the credential payload", alts.keyword, payloadName, name)
+			}
+			payload, payloadName = def, name
+		}
+		if payload == nil && len(branches) == 1 {
+			payload = branches[0]
 		}
 		if payload != nil {
 			if err := merge(payload); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%s: %w", alts.keyword, err)
 			}
 		}
 	}
