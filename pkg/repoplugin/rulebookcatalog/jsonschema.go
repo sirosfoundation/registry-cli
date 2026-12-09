@@ -21,6 +21,46 @@ type jsonSchema struct {
 	Properties  properties             `json:"properties"`
 	Required    []string               `json:"required"`
 	Defs        map[string]*jsonSchema `json:"$defs"`
+	OneOf       []schemaRef            `json:"oneOf"`
+	AnyOf       []schemaRef            `json:"anyOf"`
+	AllOf       []schemaRef            `json:"allOf"`
+}
+
+// schemaRef is a subschema of oneOf, anyOf or allOf; only its $ref is used.
+type schemaRef struct {
+	Ref string `json:"$ref"`
+}
+
+// resolveRootObject returns the object schema that describes the credential
+// payload. That is schema itself unless it has no properties and points with
+// oneOf, anyOf or allOf at a "#/$defs/<name>" that has them (a schema covering
+// both the issued payload and a presentation wrapper): then the first such
+// definition, keeping the root's title and description where it has none.
+func resolveRootObject(schema *jsonSchema) *jsonSchema {
+	if len(schema.Properties.names) > 0 {
+		return schema
+	}
+	for _, refs := range [][]schemaRef{schema.OneOf, schema.AnyOf, schema.AllOf} {
+		for _, r := range refs {
+			name, ok := strings.CutPrefix(r.Ref, "#/$defs/")
+			if !ok {
+				continue
+			}
+			def := schema.Defs[name]
+			if def == nil || len(def.Properties.names) == 0 {
+				continue
+			}
+			out := *def
+			if out.Title == "" {
+				out.Title = schema.Title
+			}
+			if out.Description == "" {
+				out.Description = schema.Description
+			}
+			return &out
+		}
+	}
+	return schema
 }
 
 // propertyDef represents a property definition within a JSON Schema.
@@ -195,10 +235,11 @@ func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[s
 		return nil, false, fmt.Errorf("reading schema file: %w", err)
 	}
 
-	var schema jsonSchema
-	if err = json.Unmarshal(data, &schema); err != nil {
+	var root jsonSchema
+	if err = json.Unmarshal(data, &root); err != nil {
 		return nil, false, fmt.Errorf("parsing JSON Schema: %w", err)
 	}
+	schema := *resolveRootObject(&root)
 
 	// Extract VCT
 	vct := extractVCT(&schema)
@@ -405,14 +446,21 @@ func buildRendering(assets map[string]string) *vctmRendering {
 	return rendering
 }
 
-// rulebookVCTPatterns find the type-level VCT a rulebook names when the data
-// schema leaves vct open (issuer-specific VCTs that extend a base type), in
-// order of preference: an explicit "base VCT is: `<uri>`", the "MUST extend
-// `<uri>`" requirement on issuer VCTs, and an "extends" claim in an example.
+// rulebookVCTPatterns find the type-level VCT a rulebook names, used when the
+// data schema leaves vct open (issuer-specific VCTs that extend a base type)
+// or when there is no data schema. In order of preference: an explicit "base
+// VCT is: `<uri>`", the "MUST extend `<uri>`" requirement on issuer VCTs, an
+// "extends" claim in an example, and the rulebook's statement of its
+// "Verifiable Credential Type (vct)".
 var rulebookVCTPatterns = []*regexp.Regexp{
 	regexp.MustCompile("(?i)base VCT is:?\\s*`([^`\\s]+)`"),
 	regexp.MustCompile("(?i)MUST extend\\s*`([^`\\s]+)`"),
 	regexp.MustCompile(`"extends"\s*:\s*"([^"\s]+)"`),
+	// "**Verifiable Credential Type (`vct`):** `<vct>`", the value sometimes
+	// written as "vct: <vct>".
+	regexp.MustCompile("(?i)Verifiable Credential Type\\s*\\(\\s*`?vct`?\\s*\\)\\s*:?\\s*(?:\\*\\*)?\\s*:?\\s*`(?:vct:\\s*)?([^`\\s]+)`"),
+	// "The Verifiable Credential Type (`vct`) ... is:" and a code block.
+	regexp.MustCompile("(?i)Verifiable Credential Type\\s*\\(\\s*`?vct`?\\s*\\)[^:\\n]{0,60}\\bis:\\s*```[a-z]*\\s*(\\S+)\\s*```"),
 }
 
 // rulebookBaseVCT returns the base VCT a rulebook names, or "" when the

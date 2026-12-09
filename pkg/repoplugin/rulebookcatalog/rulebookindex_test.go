@@ -1,0 +1,220 @@
+package rulebookcatalog
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sirosfoundation/registry-cli/pkg/repoplugin"
+)
+
+// discoverBySlug runs Discover over root with TS11 options and returns the
+// credentials by slug.
+func discoverBySlug(t *testing.T, root string, logs *bytes.Buffer) map[string]repoplugin.DiscoveredCredential {
+	t.Helper()
+	creds, err := (&RulebookCatalog{}).Discover(repoplugin.Context{
+		RepoDir: root, Organization: "org", BaseURL: "https://r.example",
+		Options: map[string]string{"attestation_los": "iso_18045_high", "binding_type": "key"},
+		Logger:  slog.New(slog.NewTextHandler(logs, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]repoplugin.DiscoveredCredential)
+	for _, c := range creds {
+		if _, dup := out[c.Slug]; dup {
+			t.Fatalf("slug %q discovered twice", c.Slug)
+		}
+		out[c.Slug] = c
+	}
+	return out
+}
+
+// rulebookNaming is a rulebook in the catalogue's own phrasing, naming vct.
+func rulebookNaming(vct string) string {
+	return strings.Replace(templateRulebook, "MUST extend `https://example.eu/thing/1.0` via `\"extends\"`",
+		"**Verifiable Credential Type (`vct`):** `"+vct+"`", 1)
+}
+
+func TestRulebookBaseVCT_VCTStatement(t *testing.T) {
+	tests := []struct{ name, text, want string }{
+		{"bold, code vct", "**Verifiable Credential Type (`vct`):** `eu.we-build:einvoice:1`\n", "eu.we-build:einvoice:1"},
+		{"bold, plain vct", "- **Verifiable Credential Type (vct):** `eu.webuildconsortium.helloworld.v1`\n", "eu.webuildconsortium.helloworld.v1"},
+		{"value prefixed vct:", "**Verifiable Credential Type (`vct`):** `vct: eu.we-build.pda1.1`\n", "eu.we-build.pda1.1"},
+		{"code block", "The Verifiable Credential Type (`vct`) for this attestation type is:\n\n```text\nurn:eu.europa.ec.eudi:ferry_boarding_pass:1\n```\n", "urn:eu.europa.ec.eudi:ferry_boarding_pass:1"},
+		{"code block, short", "The Verifiable Credential Type (`vct`) is:\n\n```text\nVerifiableVerifiedSkill\n```\n", "VerifiableVerifiedSkill"},
+		{"base VCT wins", "**Verifiable Credential Type (`vct`):** `urn:a`\n\nThe base VCT is: `urn:b`\n", "urn:b"},
+		{"no value", "*In this section, a Verifiable Credential Type (`vct`) SHALL be defined,\n", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, root, "README.md", tt.text)
+			if got := rulebookBaseVCT(filepath.Join(root, "README.md")); got != tt.want {
+				t.Errorf("rulebookBaseVCT = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDiscover_RulebookFoundByLink(t *testing.T) {
+	root := t.TempDir()
+	// The schema leaves vct open; the rulebook named differently links it
+	// and names the vct.
+	writeFile(t, root, "data-schemas/sd-jwt/pda1-sd-jwt.json",
+		`{"title":"PD A1","type":"object","properties":{"vct":{"type":"string"},"a":{"type":"string"}}}`)
+	writeFile(t, root, "rulebooks/rb-a1/README.md",
+		rulebookNaming("vct: eu.we-build.pda1.1")+"\nSee [schema](../../data-schemas/sd-jwt/pda1-sd-jwt.json).\n")
+
+	var logs bytes.Buffer
+	got := discoverBySlug(t, root, &logs)
+	if len(got) != 1 {
+		t.Fatalf("got slugs %v, want pda1 only (rb-a1 belongs to it):\n%s", keys(got), logs.String())
+	}
+	c := got["pda1"]
+	if c.RulebookPath != filepath.Join(root, "rulebooks/rb-a1/README.md") {
+		t.Errorf("RulebookPath = %q", c.RulebookPath)
+	}
+	if v := vctOf(c.GeneratedVCTM); v != "eu.we-build.pda1.1" {
+		t.Errorf("vct = %q", v)
+	}
+	if c.SchemaMetaSource == nil || c.SchemaMetaSource.RulebookURI != "https://r.example/org/pda1/rulebook.html" {
+		t.Errorf("SchemaMetaSource = %+v", c.SchemaMetaSource)
+	}
+}
+
+func TestDiscover_RulebookFoundByVCT(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "data-schemas/sd-jwt/esg-certificate-sd-jwt.json",
+		`{"title":"ESG","type":"object","properties":{"vct":{"const":"eu.we-build:esgcertificate:1"}}}`)
+	writeFile(t, root, "rulebooks/rb-esg/README.md", rulebookNaming("eu.we-build:esgcertificate:1"))
+
+	var logs bytes.Buffer
+	got := discoverBySlug(t, root, &logs)
+	if len(got) != 1 || got["esg-certificate"].RulebookPath != filepath.Join(root, "rulebooks/rb-esg/README.md") {
+		t.Fatalf("got %v (rulebook %q), want esg-certificate with rb-esg:\n%s",
+			keys(got), got["esg-certificate"].RulebookPath, logs.String())
+	}
+}
+
+func TestDiscover_LowercaseReadme(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "data-schemas/sd-jwt/eInvoice-sd-jwt.json", minimalSDJWT)
+	writeFile(t, root, "rulebooks/rb-eInvoice/readme.md", templateRulebook)
+
+	var logs bytes.Buffer
+	got := discoverBySlug(t, root, &logs)
+	if got["eInvoice"].RulebookPath != filepath.Join(root, "rulebooks/rb-eInvoice/readme.md") {
+		t.Fatalf("eInvoice rulebook = %q:\n%s", got["eInvoice"].RulebookPath, logs.String())
+	}
+}
+
+func TestDiscover_RulebookNotGuessed(t *testing.T) {
+	root := t.TempDir()
+	// Two rulebooks name the schema's vct: neither is chosen.
+	writeFile(t, root, "data-schemas/sd-jwt/two-sd-jwt.json", minimalSDJWT)
+	writeFile(t, root, "rulebooks/rb-x/README.md", rulebookNaming("urn:test:1"))
+	writeFile(t, root, "rulebooks/rb-y/README.md", rulebookNaming("urn:test:1"))
+	// A rulebook named after another schema is not given away by link.
+	writeFile(t, root, "data-schemas/sd-jwt/other-sd-jwt.json",
+		`{"title":"O","type":"object","properties":{"vct":{"const":"urn:other:1"}}}`)
+	writeFile(t, root, "data-schemas/sd-jwt/linked-sd-jwt.json",
+		`{"title":"L","type":"object","properties":{"vct":{"const":"urn:linked:1"}}}`)
+	writeFile(t, root, "rulebooks/rb-other/README.md",
+		rulebookNaming("urn:other:1")+"\nSee data-schemas/sd-jwt/linked-sd-jwt.json.\n")
+
+	var logs bytes.Buffer
+	got := discoverBySlug(t, root, &logs)
+	if p := got["two"].RulebookPath; p != "" {
+		t.Errorf("two: rulebook %q chosen from two candidates", p)
+	}
+	if p := got["linked"].RulebookPath; p != "" {
+		t.Errorf("linked: took %q, the rulebook of other", p)
+	}
+	if p := got["other"].RulebookPath; p != filepath.Join(root, "rulebooks/rb-other/README.md") {
+		t.Errorf("other: rulebook %q", p)
+	}
+}
+
+func TestDiscover_ClaimedRulebookNotPublishedAlone(t *testing.T) {
+	root := t.TempDir()
+	// The schema links its rulebook but fails to convert (it is not JSON):
+	// the rulebook still belongs to it and is not published on its own.
+	writeFile(t, root, "data-schemas/sd-jwt/pda1-sd-jwt.json", `{"title":`)
+	writeFile(t, root, "rulebooks/rb-a1/README.md",
+		templateRulebook+"\nSee data-schemas/sd-jwt/pda1-sd-jwt.json.\n")
+
+	var logs bytes.Buffer
+	got := discoverBySlug(t, root, &logs)
+	if len(got) != 0 {
+		t.Fatalf("got %v, want nothing (rb-a1 belongs to the broken pda1):\n%s", keys(got), logs.String())
+	}
+
+	// Without the link, rb-a1 is a type of its own.
+	writeFile(t, root, "rulebooks/rb-a1/README.md", templateRulebook)
+	logs.Reset()
+	got = discoverBySlug(t, root, &logs)
+	if got["a1"].Slug == "" {
+		t.Fatalf("got %v, want a1 published from its rulebook:\n%s", keys(got), logs.String())
+	}
+}
+
+func TestDiscover_TypeMetadataVCT(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "data-schemas/sd-jwt/poa-pox-sd-jwt.json",
+		`{"title":"PoX","type":"object","properties":{"vct":{"type":"string","format":"uri"},"a":{"type":"string"}}}`)
+	writeFile(t, root, "data-schemas/sd-jwt/poa-pox-sd-jwt-type-metadata.json",
+		`{"vct":"https://credentials.example/pox/v7","extends":null}`)
+	// The type metadata document comes before the rulebook's base VCT.
+	writeFile(t, root, "rulebooks/rb-poa-pox/README.md", rulebookNaming("urn:rulebook:1"))
+
+	var logs bytes.Buffer
+	got := discoverBySlug(t, root, &logs)
+	c := got["poa-pox"]
+	if v := vctOf(c.GeneratedVCTM); v != "https://credentials.example/pox/v7" {
+		t.Fatalf("vct = %q:\n%s", v, logs.String())
+	}
+	if len(got) != 1 {
+		t.Errorf("got %v, want poa-pox only", keys(got))
+	}
+	if !strings.Contains(logs.String(), "using the vct of the type metadata document next to it") {
+		t.Errorf("missing warning:\n%s", logs.String())
+	}
+}
+
+func TestConvert_PropertiesUnderDefs(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "s.json", `{
+	  "title": "Hello",
+	  "oneOf": [{"$ref": "#/$defs/issuance"}, {"$ref": "#/$defs/presentation"}],
+	  "$defs": {
+	    "issuance": {"type": "object", "required": ["message"], "properties": {
+	      "vct": {"const": "urn:hello:1"}, "message": {"type": "string"}, "extra": {"type": "string"}}},
+	    "presentation": {"type": "object", "properties": {"sd_jwt": {"type": "string"}}}
+	  }
+	}`)
+	out, usedFallback, err := convertJSONSchemaToVCTM(filepath.Join(root, "s.json"), "hello", "https://r.example", "org", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v vctmOutput
+	if err := json.Unmarshal(out, &v); err != nil {
+		t.Fatal(err)
+	}
+	if usedFallback || v.VCT != "urn:hello:1" || v.Name != "Hello" {
+		t.Errorf("vct %q name %q fallback %v", v.VCT, v.Name, usedFallback)
+	}
+	var paths []string
+	for _, c := range v.Claims {
+		paths = append(paths, c.Path[0].(string))
+		if c.Path[0] == "message" && !c.Mandatory {
+			t.Error("message should be mandatory")
+		}
+	}
+	if strings.Join(paths, ",") != "message,extra" {
+		t.Errorf("claims %v, want message,extra (from $defs/issuance)", paths)
+	}
+}

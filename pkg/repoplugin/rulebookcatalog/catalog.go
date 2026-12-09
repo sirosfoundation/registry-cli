@@ -76,6 +76,10 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 
 	var results []repoplugin.DiscoveredCredential
 	sdSlugs := make(map[string]bool)
+	rulebooks := indexRulebooks(rulebooksDir)
+	// Rulebooks some data schema already uses; rulebook-only discovery
+	// leaves them alone even when the schema failed to convert.
+	claimed := make(map[string]bool)
 
 	// mdoc files by normalized slug, so an SD-JWT type finds its mdoc schema
 	// when only one of the two file names carries a dsNNN- prefix.
@@ -87,6 +91,18 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 				mdocBySlug[slug] = name
 			}
 		}
+	}
+
+	// Slugs that have a schema file of their own: their rb-<slug> rulebook
+	// is never given to another schema.
+	schemaSlugs := make(map[string]bool, len(sdEntries)+len(mdocBySlug))
+	for _, name := range sdEntries {
+		if strings.HasSuffix(name, "-sd-jwt.json") {
+			schemaSlugs[normalizeSlug(strings.TrimSuffix(name, "-sd-jwt.json"))] = true
+		}
+	}
+	for slug := range mdocBySlug {
+		schemaSlugs[slug] = true
 	}
 
 	// SD-JWT VC schemas: each one is a credential type.
@@ -105,20 +121,33 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 		// Discover visual assets (SVG templates, logos)
 		assets, assetFiles := discoverAssets(repoDir, sdJWTDir, slug, rawSlug, ctx.BaseURL, ctx.Organization)
 
+		// The rulebook is the one named after the schema, else the one that
+		// links the schema file, else the one naming the schema's vct.
+		rulebookPath := rulebooks.find(slug, rawSlug, filename, schemaFileVCT(schemaPath), schemaSlugs)
+		if rulebookPath != "" {
+			claimed[rulebookPath] = true
+		}
+
 		// Parse JSON Schema and convert to VCTM (including asset references).
-		// A schema that leaves vct open falls back to the base VCT its
+		// A schema that leaves vct open falls back to the vct of the type
+		// metadata document kept next to it, else to the base VCT its
 		// rulebook names.
-		rulebookPath := findRulebook(rulebooksDir, slug, rawSlug)
-		baseVCT := rulebookBaseVCT(rulebookPath)
-		vctmJSON, usedRulebookVCT, err := convertJSONSchemaToVCTM(schemaPath, slug, ctx.BaseURL, ctx.Organization, assets, baseVCT)
+		fallbackVCT, fallbackFrom := typeMetadataVCT(sdJWTDir, rawSlug), rawSlug+"-sd-jwt-type-metadata.json"
+		if fallbackVCT == "" {
+			fallbackVCT, fallbackFrom = rulebooks.baseVCT[rulebookPath], rulebookPath
+		}
+		vctmJSON, usedFallback, err := convertJSONSchemaToVCTM(schemaPath, slug, ctx.BaseURL, ctx.Organization, assets, fallbackVCT)
 		if err != nil {
 			logger.Warn("skipping credential: JSON Schema conversion failed",
 				"file", filename, "slug", slug, "error", err)
 			continue
 		}
-		if usedRulebookVCT {
+		if usedFallback && fallbackFrom == rulebookPath {
 			logger.Warn("schema has no vct value; using the base VCT named in the rulebook",
-				"file", filename, "slug", slug, "vct", baseVCT, "rulebook", rulebookPath)
+				"file", filename, "slug", slug, "vct", fallbackVCT, "rulebook", rulebookPath)
+		} else if usedFallback {
+			logger.Warn("schema has no vct value; using the vct of the type metadata document next to it",
+				"file", filename, "slug", slug, "vct", fallbackVCT, "type_metadata", fallbackFrom)
 		}
 
 		cred := repoplugin.DiscoveredCredential{
@@ -152,7 +181,7 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 			}
 		}
 
-		r.finishCredential(&cred, ctx, rulebooksDir, rawSlug)
+		r.finishCredential(&cred, ctx, rulebookPath)
 		results = append(results, cred)
 		logger.Info("discovered credential from catalog",
 			"org", ctx.Organization, "slug", slug,
@@ -199,23 +228,14 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 			SourceURL:   ctx.Options["source_url"],
 			SourceRepo:  ctx.Options["source_repo"],
 		}
-		r.finishCredential(&cred, ctx, rulebooksDir, rawSlug)
+		r.finishCredential(&cred, ctx, rulebooks.byName(slug, rawSlug))
 		results = append(results, cred)
 		logger.Info("discovered mdoc-only credential from catalog",
 			"org", ctx.Organization, "slug", slug,
 			"has_rulebook", cred.RulebookPath != "")
 	}
 
-	// Slugs that have a schema file, whether or not it converted: their
-	// rulebook belongs to that schema.
-	schemaSlugs := make(map[string]bool, len(sdSlugs)+len(mdocBySlug))
-	for slug := range sdSlugs {
-		schemaSlugs[slug] = true
-	}
-	for slug := range mdocBySlug {
-		schemaSlugs[slug] = true
-	}
-	results = append(results, r.discoverRulebookOnly(ctx, repoDir, sdJWTDir, rulebooksDir, schemaSlugs, results)...)
+	results = append(results, r.discoverRulebookOnly(ctx, repoDir, sdJWTDir, rulebooks, schemaSlugs, claimed, results)...)
 
 	logger.Info("rulebook-catalog discovery complete",
 		"credentials", len(results))
@@ -226,12 +246,8 @@ func (r *RulebookCatalog) Discover(ctx repoplugin.Context) ([]repoplugin.Discove
 // data schema claimed, when the rulebook names a base VCT: the VCTM is built
 // from the rulebook text. Each such type, and each rulebook left out, is
 // logged as a warning.
-func (r *RulebookCatalog) discoverRulebookOnly(ctx repoplugin.Context, repoDir, sdJWTDir, rulebooksDir string, schemaSlugs map[string]bool, found []repoplugin.DiscoveredCredential) []repoplugin.DiscoveredCredential {
+func (r *RulebookCatalog) discoverRulebookOnly(ctx repoplugin.Context, repoDir, sdJWTDir string, rulebooks *rulebookIndex, schemaSlugs, claimed map[string]bool, found []repoplugin.DiscoveredCredential) []repoplugin.DiscoveredCredential {
 	logger := ctx.Logger
-	entries, err := os.ReadDir(rulebooksDir)
-	if err != nil {
-		return nil
-	}
 
 	usedRulebooks := make(map[string]bool)
 	usedSlugs := make(map[string]bool)
@@ -250,18 +266,15 @@ func (r *RulebookCatalog) discoverRulebookOnly(ctx repoplugin.Context, repoDir, 
 	}
 
 	var results []repoplugin.DiscoveredCredential
-	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "rb-") {
-			continue
-		}
-		rawSlug := strings.TrimPrefix(e.Name(), "rb-")
+	for _, dir := range rulebooks.dirs {
+		rawSlug := strings.TrimPrefix(dir, "rb-")
 		slug := normalizeSlug(rawSlug)
-		rbPath := filepath.Join(rulebooksDir, e.Name(), "README.md")
-		if _, statErr := os.Stat(rbPath); statErr != nil || usedRulebooks[rbPath] || usedSlugs[slug] || schemaSlugs[slug] {
+		rbPath := rulebooks.readme[dir]
+		if claimed[rbPath] || usedRulebooks[rbPath] || usedSlugs[slug] || schemaSlugs[slug] {
 			continue
 		}
 
-		vct := rulebookBaseVCT(rbPath)
+		vct := rulebooks.baseVCT[rbPath]
 		if vct == "" {
 			logger.Warn("skipping rulebook: no data schema named after it and no base VCT in it",
 				"rulebook", rbPath, "slug", slug)
@@ -290,7 +303,7 @@ func (r *RulebookCatalog) discoverRulebookOnly(ctx repoplugin.Context, repoDir, 
 			SourceURL:     ctx.Options["source_url"],
 			SourceRepo:    ctx.Options["source_repo"],
 		}
-		r.finishCredential(&cred, ctx, rulebooksDir, rawSlug)
+		r.finishCredential(&cred, ctx, rbPath)
 		usedSlugs[slug] = true
 		usedVCTs[vct] = slug
 		results = append(results, cred)
@@ -321,23 +334,9 @@ func readSchemaDir(dir string) ([]string, error) {
 
 // finishCredential attaches the rulebook and the source-level metadata
 // (options) shared by every credential type.
-func (r *RulebookCatalog) finishCredential(cred *repoplugin.DiscoveredCredential, ctx repoplugin.Context, rulebooksDir, rawSlug string) {
-	cred.RulebookPath = findRulebook(rulebooksDir, cred.Slug, rawSlug)
+func (r *RulebookCatalog) finishCredential(cred *repoplugin.DiscoveredCredential, ctx repoplugin.Context, rulebookPath string) {
+	cred.RulebookPath = rulebookPath
 	cred.SchemaMetaSource = buildSchemaMetaFromOptions(ctx.Options, cred.Slug, ctx.BaseURL, ctx.Organization, cred.RulebookPath != "")
-}
-
-// findRulebook returns rulebooks/rb-<slug>/README.md (or the rb-<rawSlug>
-// form), or "" when the type has no rulebook.
-func findRulebook(rulebooksDir, slug, rawSlug string) string {
-	for _, rbPath := range []string{
-		filepath.Join(rulebooksDir, "rb-"+slug, "README.md"),
-		filepath.Join(rulebooksDir, "rb-"+rawSlug, "README.md"),
-	} {
-		if _, err := os.Stat(rbPath); err == nil {
-			return rbPath
-		}
-	}
-	return ""
 }
 
 // discoverAssets searches for SVG templates, logos, and other visual assets
