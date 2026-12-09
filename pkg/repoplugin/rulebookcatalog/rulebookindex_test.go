@@ -187,11 +187,11 @@ func TestDiscover_TypeMetadataVCT(t *testing.T) {
 
 // convertPaths converts schema and returns the VCTM's vct and its claims as
 // "path" or "path*" when mandatory.
-func convertPaths(t *testing.T, schema string) (string, []string, error) {
+func convertPaths(t *testing.T, schema, fallbackVCT string) (string, []string, error) {
 	t.Helper()
 	root := t.TempDir()
 	writeFile(t, root, "s.json", schema)
-	out, _, err := convertJSONSchemaToVCTM(filepath.Join(root, "s.json"), "s", "https://r.example", "org", nil, "")
+	out, _, err := convertJSONSchemaToVCTM(filepath.Join(root, "s.json"), "s", "https://r.example", "org", nil, fallbackVCT)
 	if err != nil {
 		return "", nil, err
 	}
@@ -218,25 +218,37 @@ const helloDefs = `"$defs": {
 
 func TestConvert_PropertiesUnderDefs(t *testing.T) {
 	tests := []struct {
-		name, schema, wantVCT, wantClaims string
+		name, schema, fallback, wantVCT, wantClaims string
 	}{
-		{"oneOf payload first", `{"title":"Hello","oneOf":[{"$ref":"#/$defs/issuance"},{"$ref":"#/$defs/presentation"}],` + helloDefs + `}`,
+		{"oneOf payload first", `{"title":"Hello","oneOf":[{"$ref":"#/$defs/issuance"},{"$ref":"#/$defs/presentation"}],` + helloDefs + `}`, "",
 			"urn:hello:1", "message*,extra"},
-		{"oneOf payload last", `{"title":"Hello","oneOf":[{"$ref":"#/$defs/presentation"},{"$ref":"#/$defs/issuance"}],` + helloDefs + `}`,
+		{"oneOf payload last", `{"title":"Hello","oneOf":[{"$ref":"#/$defs/presentation"},{"$ref":"#/$defs/issuance"}],` + helloDefs + `}`, "",
 			"urn:hello:1", "message*,extra"},
-		{"root required applies", `{"title":"Hello","required":["extra"],"anyOf":[{"$ref":"#/$defs/issuance"}],` + helloDefs + `}`,
+		{"root required applies", `{"title":"Hello","required":["extra"],"anyOf":[{"$ref":"#/$defs/issuance"}],` + helloDefs + `}`, "",
 			"urn:hello:1", "message*,extra*"},
 		{"allOf merges", `{"title":"A","required":["c"],"allOf":[{"$ref":"#/$defs/base"},{"$ref":"#/$defs/attrs"}],"$defs":{
 			"base":{"required":["vct"],"properties":{"vct":{"const":"urn:a:1"}}},
-			"attrs":{"required":["b"],"properties":{"b":{"type":"string"},"c":{"type":"string"}}}}}`,
+			"attrs":{"required":["b"],"properties":{"b":{"type":"string"},"c":{"type":"string"}}}}}`, "",
 			"urn:a:1", "b*,c*"},
 		{"two payloads", `{"title":"Hello","oneOf":[{"$ref":"#/$defs/issuance"},{"$ref":"#/$defs/other"}],"$defs":{
-			"issuance":{"properties":{"vct":{"const":"urn:hello:1"}}},"other":{"properties":{"vct":{"const":"urn:other:1"}}}}}`,
+			"issuance":{"properties":{"vct":{"const":"urn:hello:1"}}},"other":{"properties":{"vct":{"const":"urn:other:1"}}}}}`, "",
+			"", ""},
+		{"two payloads, fallback set", `{"title":"Hello","oneOf":[{"$ref":"#/$defs/issuance"},{"$ref":"#/$defs/other"}],"$defs":{
+			"issuance":{"properties":{"vct":{"const":"urn:hello:1"}}},"other":{"properties":{"vct":{"const":"urn:other:1"}}}}}`, "urn:fallback:1",
+			"", ""},
+		{"boolean subschemas", `{"title":"B","properties":{"vct":{"const":"urn:b:1"},"x":{"type":"string"}},"allOf":[true],"oneOf":[false,{"$ref":"#/$defs/z"}]}`, "",
+			"urn:b:1", "x"},
+		{"allOf constraints merge", `{"title":"A","allOf":[{"$ref":"#/$defs/base"},{"$ref":"#/$defs/fixed"}],"$defs":{
+			"base":{"properties":{"vct":{"type":"string"},"b":{"type":"string"}}},
+			"fixed":{"required":["b"],"properties":{"vct":{"const":"urn:a:2"},"b":{"description":"B"}}}}}`, "urn:fallback:1",
+			"urn:a:2", "b*"},
+		{"allOf conflict", `{"title":"A","allOf":[{"$ref":"#/$defs/one"},{"$ref":"#/$defs/two"}],"$defs":{
+			"one":{"properties":{"vct":{"const":"urn:a:1"}}},"two":{"properties":{"vct":{"const":"urn:a:2"}}}}}`, "urn:fallback:1",
 			"", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			vct, claims, err := convertPaths(t, tt.schema)
+			vct, claims, err := convertPaths(t, tt.schema, tt.fallback)
 			if tt.wantVCT == "" {
 				if err == nil {
 					t.Fatalf("converted to vct %q claims %v, want no vct", vct, claims)

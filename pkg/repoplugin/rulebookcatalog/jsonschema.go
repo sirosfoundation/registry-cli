@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 )
@@ -27,21 +28,39 @@ type jsonSchema struct {
 }
 
 // schemaRef is a subschema of oneOf, anyOf or allOf; only its $ref is used.
+// A boolean subschema (true or false) is valid JSON Schema and has no $ref.
 type schemaRef struct {
-	Ref string `json:"$ref"`
+	Ref string
+}
+
+func (r *schemaRef) UnmarshalJSON(data []byte) error {
+	var b bool
+	if json.Unmarshal(data, &b) == nil {
+		*r = schemaRef{}
+		return nil
+	}
+	var obj struct {
+		Ref string `json:"$ref"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return fmt.Errorf("subschema must be an object or a boolean: %w", err)
+	}
+	r.Ref = obj.Ref
+	return nil
 }
 
 // resolveRootObject returns the object schema that describes the credential
 // payload. That is schema itself when it has properties. Otherwise, for a
 // schema built from "#/$defs/<name>" references: allOf merges every
-// referenced definition; oneOf or anyOf takes the one branch that declares
-// vct (a schema covering both the issued payload and a presentation wrapper).
-// The root's required list applies too, and its title and description fill
-// in where the definition has none. Anything else, such as two oneOf branches
-// declaring vct, returns schema unchanged, which converts to no vct.
-func resolveRootObject(schema *jsonSchema) *jsonSchema {
+// referenced definition, constraints on a repeated property included; oneOf
+// or anyOf takes the one branch that declares vct (a schema covering both the
+// issued payload and a presentation wrapper). The root's required list
+// applies too, and its title and description fill in where the definition has
+// none. Two branches declaring vct, or allOf definitions that contradict each
+// other, are an error. Anything else returns schema unchanged.
+func resolveRootObject(schema *jsonSchema) (*jsonSchema, error) {
 	if len(schema.Properties.names) > 0 {
-		return schema
+		return schema, nil
 	}
 	defOf := func(r schemaRef) *jsonSchema {
 		name, ok := strings.CutPrefix(r.Ref, "#/$defs/")
@@ -52,33 +71,30 @@ func resolveRootObject(schema *jsonSchema) *jsonSchema {
 	}
 
 	out := jsonSchema{Title: schema.Title, Description: schema.Description}
-	merge := func(def *jsonSchema) {
+	merge := func(def *jsonSchema) error {
 		if out.Title == "" {
 			out.Title = def.Title
 		}
 		if out.Description == "" {
 			out.Description = def.Description
 		}
-		for _, n := range def.Properties.names {
-			if _, dup := out.Properties.defs[n]; dup {
-				continue
-			}
-			if out.Properties.defs == nil {
-				out.Properties.defs = make(map[string]*propertyDef)
-			}
-			out.Properties.names = append(out.Properties.names, n)
-			out.Properties.defs[n] = def.Properties.defs[n]
+		if err := mergeProperties(&out.Properties, def.Properties); err != nil {
+			return err
 		}
 		out.Required = append(out.Required, def.Required...)
+		return nil
 	}
 
 	for _, r := range schema.AllOf {
 		if def := defOf(r); def != nil {
-			merge(def)
+			if err := merge(def); err != nil {
+				return nil, fmt.Errorf("allOf: %w", err)
+			}
 		}
 	}
 	if len(out.Properties.names) == 0 {
 		var payload *jsonSchema
+		var payloadRef string
 		for _, refs := range [][]schemaRef{schema.OneOf, schema.AnyOf} {
 			for _, r := range refs {
 				def := defOf(r)
@@ -89,21 +105,98 @@ func resolveRootObject(schema *jsonSchema) *jsonSchema {
 					continue
 				}
 				if payload != nil && payload != def {
-					return schema
+					return nil, fmt.Errorf("both %s and %s declare vct: cannot tell which is the credential payload", payloadRef, r.Ref)
 				}
-				payload = def
+				payload, payloadRef = def, r.Ref
 			}
 		}
 		if payload == nil {
-			return schema
+			return schema, nil
 		}
-		merge(payload)
+		if err := merge(payload); err != nil {
+			return nil, err
+		}
 	}
 	if len(out.Properties.names) == 0 {
-		return schema
+		return schema, nil
 	}
 	out.Required = append(out.Required, schema.Required...)
-	return &out
+	return &out, nil
+}
+
+// mergeProperties adds src's properties to dst. A property both declare gets
+// the constraints of both (see mergeProperty).
+func mergeProperties(dst *properties, src properties) error {
+	for _, n := range src.names {
+		def := src.defs[n]
+		if dst.defs == nil {
+			dst.defs = make(map[string]*propertyDef)
+		}
+		prev, dup := dst.defs[n]
+		if !dup {
+			dst.names = append(dst.names, n)
+			dst.defs[n] = def
+			continue
+		}
+		merged, err := mergeProperty(prev, def)
+		if err != nil {
+			return fmt.Errorf("property %q: %w", n, err)
+		}
+		dst.defs[n] = merged
+	}
+	return nil
+}
+
+// mergeProperty combines two declarations of one property, both of which
+// apply: what only one sets is kept, and a type, const or enum that the two
+// set differently is an error.
+func mergeProperty(a, b *propertyDef) (*propertyDef, error) {
+	if a == nil {
+		return b, nil
+	}
+	if b == nil {
+		return a, nil
+	}
+	out := *a
+	switch {
+	case len(a.Type) == 0:
+		out.Type = b.Type
+	case len(b.Type) > 0 && !reflect.DeepEqual(a.Type, b.Type):
+		return nil, fmt.Errorf("type %v and %v", a.Type, b.Type)
+	}
+	switch {
+	case a.Const == nil:
+		out.Const = b.Const
+	case b.Const != nil && !reflect.DeepEqual(a.Const, b.Const):
+		return nil, fmt.Errorf("const %v and %v", a.Const, b.Const)
+	}
+	switch {
+	case len(a.Enum) == 0:
+		out.Enum = b.Enum
+	case len(b.Enum) > 0 && !reflect.DeepEqual(a.Enum, b.Enum):
+		return nil, fmt.Errorf("enum %v and %v", a.Enum, b.Enum)
+	}
+	if out.Description == "" {
+		out.Description = b.Description
+	}
+	if out.Format == "" {
+		out.Format = b.Format
+	}
+	if len(out.Examples) == 0 {
+		out.Examples = b.Examples
+	}
+	if out.Items == nil {
+		out.Items = b.Items
+	}
+	out.Properties = properties{names: append([]string(nil), a.Properties.names...), defs: make(map[string]*propertyDef, len(a.Properties.defs))}
+	for k, v := range a.Properties.defs {
+		out.Properties.defs[k] = v
+	}
+	if err := mergeProperties(&out.Properties, b.Properties); err != nil {
+		return nil, err
+	}
+	out.Required = append(append([]string(nil), a.Required...), b.Required...)
+	return &out, nil
 }
 
 // propertyDef represents a property definition within a JSON Schema.
@@ -282,7 +375,11 @@ func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[s
 	if err = json.Unmarshal(data, &root); err != nil {
 		return nil, false, fmt.Errorf("parsing JSON Schema: %w", err)
 	}
-	schema := *resolveRootObject(&root)
+	resolved, err := resolveRootObject(&root)
+	if err != nil {
+		return nil, false, fmt.Errorf("schema %s: %w", schemaPath, err)
+	}
+	schema := *resolved
 
 	// Extract VCT
 	vct := extractVCT(&schema)

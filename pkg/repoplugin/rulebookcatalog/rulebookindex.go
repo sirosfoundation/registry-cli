@@ -163,5 +163,9 @@ func schemaFileVCT(path string) string {
 	if json.Unmarshal(data, &schema) != nil {
 		return ""
 	}
-	return extractVCT(resolveRootObject(&schema))
+	resolved, err := resolveRootObject(&schema)
+	if err != nil {
+		return ""
+	}
+	return extractVCT(resolved)
 }
