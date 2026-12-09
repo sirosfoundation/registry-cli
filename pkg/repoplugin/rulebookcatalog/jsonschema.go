@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 )
@@ -21,6 +22,235 @@ type jsonSchema struct {
 	Properties  properties             `json:"properties"`
 	Required    []string               `json:"required"`
 	Defs        map[string]*jsonSchema `json:"$defs"`
+	Definitions map[string]*jsonSchema `json:"definitions"`
+	Ref         string                 `json:"$ref"`
+	OneOf       []subschema            `json:"oneOf"`
+	AnyOf       []subschema            `json:"anyOf"`
+	AllOf       []subschema            `json:"allOf"`
+}
+
+// subschema is an entry of oneOf, anyOf or allOf: a schema, or a boolean
+// (true or false, valid JSON Schema), which is left as nil.
+type subschema struct {
+	*jsonSchema
+}
+
+func (s *subschema) UnmarshalJSON(data []byte) error {
+	var b bool
+	if json.Unmarshal(data, &b) == nil {
+		s.jsonSchema = nil
+		return nil
+	}
+	var js jsonSchema
+	if err := json.Unmarshal(data, &js); err != nil {
+		return fmt.Errorf("subschema must be an object or a boolean: %w", err)
+	}
+	s.jsonSchema = &js
+	return nil
+}
+
+// resolveRootObject returns the object schema that describes the credential
+// payload. That is schema itself when it has properties. Otherwise it is
+// built from the root's subschemas, each one inline or a "#/$defs/<name>" or
+// "#/definitions/<name>" reference: allOf merges every subschema, constraints
+// on a repeated property included, and oneOf or anyOf adds its one branch
+// that declares vct, or its only branch (a schema covering both the issued
+// payload and a presentation wrapper). The root's required list applies too,
+// and its title and description fill in where a subschema has none.
+//
+// A reference that does not resolve, two branches declaring vct, or allOf
+// subschemas that contradict each other are an error, so that no VCTM is
+// published with claims missing. A schema without properties or subschemas
+// is returned unchanged.
+func resolveRootObject(schema *jsonSchema) (*jsonSchema, error) {
+	if len(schema.Properties.names) > 0 {
+		return schema, nil
+	}
+	if len(schema.AllOf)+len(schema.OneOf)+len(schema.AnyOf) == 0 {
+		return schema, nil
+	}
+	// resolve returns the schema a subschema stands for, nil for a boolean.
+	resolve := func(sub subschema) (*jsonSchema, string, error) {
+		if sub.jsonSchema == nil {
+			return nil, "", nil
+		}
+		if sub.Ref == "" {
+			return sub.jsonSchema, "an inline subschema", nil
+		}
+		if name, ok := strings.CutPrefix(sub.Ref, "#/$defs/"); ok && schema.Defs[name] != nil {
+			return schema.Defs[name], sub.Ref, nil
+		}
+		if name, ok := strings.CutPrefix(sub.Ref, "#/definitions/"); ok && schema.Definitions[name] != nil {
+			return schema.Definitions[name], sub.Ref, nil
+		}
+		return nil, "", fmt.Errorf("cannot resolve $ref %q", sub.Ref)
+	}
+
+	out := jsonSchema{Title: schema.Title, Description: schema.Description}
+	merge := func(def *jsonSchema) error {
+		if out.Title == "" {
+			out.Title = def.Title
+		}
+		if out.Description == "" {
+			out.Description = def.Description
+		}
+		if err := mergeProperties(&out.Properties, def.Properties); err != nil {
+			return err
+		}
+		out.Required = append(out.Required, def.Required...)
+		return nil
+	}
+
+	for _, sub := range schema.AllOf {
+		def, _, err := resolve(sub)
+		if err != nil {
+			return nil, fmt.Errorf("allOf: %w", err)
+		}
+		if def != nil {
+			if err := merge(def); err != nil {
+				return nil, fmt.Errorf("allOf: %w", err)
+			}
+		}
+	}
+	for _, alts := range []struct {
+		keyword string
+		subs    []subschema
+	}{{"oneOf", schema.OneOf}, {"anyOf", schema.AnyOf}} {
+		var branches []*jsonSchema
+		var payload *jsonSchema
+		var payloadName string
+		for _, sub := range alts.subs {
+			def, name, err := resolve(sub)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", alts.keyword, err)
+			}
+			if def == nil {
+				continue
+			}
+			branches = append(branches, def)
+			if _, hasVCT := def.Properties.defs["vct"]; !hasVCT {
+				continue
+			}
+			if payload != nil && payload != def {
+				return nil, fmt.Errorf("%s: both %s and %s declare vct: cannot tell which is the credential payload", alts.keyword, payloadName, name)
+			}
+			payload, payloadName = def, name
+		}
+		if payload == nil && len(branches) == 1 {
+			payload = branches[0]
+		}
+		if payload != nil {
+			if err := merge(payload); err != nil {
+				return nil, fmt.Errorf("%s: %w", alts.keyword, err)
+			}
+		}
+	}
+	if len(out.Properties.names) == 0 {
+		return schema, nil
+	}
+	out.Required = append(out.Required, schema.Required...)
+	return &out, nil
+}
+
+// mergeProperties adds src's properties to dst. A property both declare gets
+// the constraints of both (see mergeProperty).
+func mergeProperties(dst *properties, src properties) error {
+	for _, n := range src.names {
+		def := src.defs[n]
+		if dst.defs == nil {
+			dst.defs = make(map[string]*propertyDef)
+		}
+		prev, dup := dst.defs[n]
+		if !dup {
+			dst.names = append(dst.names, n)
+			dst.defs[n] = def
+			continue
+		}
+		merged, err := mergeProperty(prev, def)
+		if err != nil {
+			return fmt.Errorf("property %q: %w", n, err)
+		}
+		dst.defs[n] = merged
+	}
+	return nil
+}
+
+// sameMembers reports whether a and b hold the same values in any order:
+// JSON Schema "type" arrays and enums are sets.
+func sameMembers[T any](a, b []T) bool {
+	count := func(list []T) map[string]int {
+		m := make(map[string]int, len(list))
+		for _, v := range list {
+			k, err := json.Marshal(v)
+			if err != nil {
+				k = []byte(fmt.Sprint(v))
+			}
+			m[string(k)]++
+		}
+		return m
+	}
+	ca, cb := count(a), count(b)
+	if len(ca) != len(cb) {
+		return false
+	}
+	for k := range ca {
+		if cb[k] == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// mergeProperty combines two declarations of one property, both of which
+// apply: what only one sets is kept, and a type, const or enum that the two
+// set differently is an error.
+func mergeProperty(a, b *propertyDef) (*propertyDef, error) {
+	if a == nil {
+		return b, nil
+	}
+	if b == nil {
+		return a, nil
+	}
+	out := *a
+	switch {
+	case len(a.Type) == 0:
+		out.Type = b.Type
+	case len(b.Type) > 0 && !sameMembers(a.Type, b.Type):
+		return nil, fmt.Errorf("type %v and %v", a.Type, b.Type)
+	}
+	switch {
+	case a.Const == nil:
+		out.Const = b.Const
+	case b.Const != nil && !reflect.DeepEqual(a.Const, b.Const):
+		return nil, fmt.Errorf("const %v and %v", a.Const, b.Const)
+	}
+	switch {
+	case len(a.Enum) == 0:
+		out.Enum = b.Enum
+	case len(b.Enum) > 0 && !sameMembers(a.Enum, b.Enum):
+		return nil, fmt.Errorf("enum %v and %v", a.Enum, b.Enum)
+	}
+	if out.Description == "" {
+		out.Description = b.Description
+	}
+	if out.Format == "" {
+		out.Format = b.Format
+	}
+	if len(out.Examples) == 0 {
+		out.Examples = b.Examples
+	}
+	if out.Items == nil {
+		out.Items = b.Items
+	}
+	out.Properties = properties{names: append([]string(nil), a.Properties.names...), defs: make(map[string]*propertyDef, len(a.Properties.defs))}
+	for k, v := range a.Properties.defs {
+		out.Properties.defs[k] = v
+	}
+	if err := mergeProperties(&out.Properties, b.Properties); err != nil {
+		return nil, err
+	}
+	out.Required = append(append([]string(nil), a.Required...), b.Required...)
+	return &out, nil
 }
 
 // propertyDef represents a property definition within a JSON Schema.
@@ -195,10 +425,15 @@ func convertJSONSchemaToVCTM(schemaPath, slug, baseURL, org string, assets map[s
 		return nil, false, fmt.Errorf("reading schema file: %w", err)
 	}
 
-	var schema jsonSchema
-	if err = json.Unmarshal(data, &schema); err != nil {
+	var root jsonSchema
+	if err = json.Unmarshal(data, &root); err != nil {
 		return nil, false, fmt.Errorf("parsing JSON Schema: %w", err)
 	}
+	resolved, err := resolveRootObject(&root)
+	if err != nil {
+		return nil, false, fmt.Errorf("schema %s: %w", schemaPath, err)
+	}
+	schema := *resolved
 
 	// Extract VCT
 	vct := extractVCT(&schema)
@@ -405,14 +640,21 @@ func buildRendering(assets map[string]string) *vctmRendering {
 	return rendering
 }
 
-// rulebookVCTPatterns find the type-level VCT a rulebook names when the data
-// schema leaves vct open (issuer-specific VCTs that extend a base type), in
-// order of preference: an explicit "base VCT is: `<uri>`", the "MUST extend
-// `<uri>`" requirement on issuer VCTs, and an "extends" claim in an example.
+// rulebookVCTPatterns find the type-level VCT a rulebook names, used when the
+// data schema leaves vct open (issuer-specific VCTs that extend a base type)
+// or when there is no data schema. In order of preference: an explicit "base
+// VCT is: `<uri>`", the "MUST extend `<uri>`" requirement on issuer VCTs, an
+// "extends" claim in an example, and the rulebook's statement of its
+// "Verifiable Credential Type (vct)".
 var rulebookVCTPatterns = []*regexp.Regexp{
 	regexp.MustCompile("(?i)base VCT is:?\\s*`([^`\\s]+)`"),
 	regexp.MustCompile("(?i)MUST extend\\s*`([^`\\s]+)`"),
 	regexp.MustCompile(`"extends"\s*:\s*"([^"\s]+)"`),
+	// "**Verifiable Credential Type (`vct`):** `<vct>`", the value sometimes
+	// written as "vct: <vct>".
+	regexp.MustCompile("(?i)Verifiable Credential Type\\s*\\(\\s*`?vct`?\\s*\\)\\s*:?\\s*(?:\\*\\*)?\\s*:?\\s*`(?:vct:\\s*)?([^`\\s]+)`"),
+	// "The Verifiable Credential Type (`vct`) ... is:" and a code block.
+	regexp.MustCompile("(?i)Verifiable Credential Type\\s*\\(\\s*`?vct`?\\s*\\)[^:\\n]{0,60}\\bis:\\s*```[a-z]*\\s*(\\S+)\\s*```"),
 }
 
 // rulebookBaseVCT returns the base VCT a rulebook names, or "" when the
